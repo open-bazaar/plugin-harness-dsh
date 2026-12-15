@@ -697,11 +697,8 @@ function runtime_mod.new(input, options)
 		connections = {},
 		sessions = {},
 		closing = {},
-		on_server_closed = nil,
+		releasing = {},
 	}, DshHarness)
-	self.on_server_closed = function()
-		self:prune_closing()
-	end
 	return self
 end
 
@@ -714,10 +711,17 @@ function DshHarness:close_connection(connection, timeout_ms)
 		return nil
 	end
 	self:prune_closing()
-	local server = connection.server
+	local server <const> = connection.server
+	local sid <const> = connection.session.id
 	connection.server = nil
 	self.closing[#self.closing + 1] = server
-	server:close(timeout_ms, self.on_server_closed)
+	self.releasing[sid] = server
+	server:close(timeout_ms, function()
+		if self.releasing[sid] == server then
+			self.releasing[sid] = nil
+		end
+		self:prune_closing()
+	end)
 	return server
 end
 
@@ -890,6 +894,11 @@ function DshHarness:reconcile_session(session, _turn, _stream_id, _has_approval,
 			finish_stream(connection.stream)
 			self:close_connection(connection, self.shutdown_timeout_ms)
 		end
+		local old <const> = self.releasing[session.id]
+		if old ~= nil and not old:wait_close(math.min(self.shutdown_timeout_ms, deadline - bcn.monotonic_ms())) then
+			old:force_kill()
+			old:wait_exit(FORCE_CLOSE_WAIT_MS)
+		end
 		local open_ok, open_err = pcall(connection.open, connection, deadline)
 		if not open_ok then
 			local needs_rec = errors.is(open_err, "BridgeUnavailable") or errors.is(open_err, "TimeoutError")
@@ -995,7 +1004,7 @@ function DshHarness:close()
 	if #closing == 0 then
 		return
 	end
-	-- Detach before yielding so on_server_closed -> prune_closing() cannot compact the table mid-iteration.
+	-- Detach before yielding so close callbacks -> prune_closing() cannot compact the table mid-iteration.
 	self.closing = {}
 	local deadline <const> = bcn.monotonic_ms() + self.shutdown_timeout_ms
 	for i = 1, #closing do
