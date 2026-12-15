@@ -249,7 +249,9 @@ function boot(ctx) {
         }
       }
     } catch (error) {
-      if (!active.cancelled && active.endReason === undefined && active.agentError === undefined) {
+      active.settleFailed = true;
+      if (!active.cancelled && active.agentError === undefined
+        && (active.endReason === undefined || active.endReason.kind === "completed")) {
         active.endReason = { kind: "error", error: structuredError(error) };
       }
     } finally {
@@ -269,7 +271,7 @@ function boot(ctx) {
         } else {
           reason = { kind: "error", error: { message: "DSH turn ended without a terminal turn/end event" } };
         }
-        let needsReconciliation = false;
+        let needsReconciliation = active.settleFailed === true;
         if (reason.kind !== "completed" && typeof agent.inbox?.remove === "function") {
           for (const id of active.messageIds) {
             try {
