@@ -61,7 +61,7 @@ function formatModel(route) {
   return route.model;
 }
 
-function parseModelOption(raw, defaults) {
+function parseModelOption(raw, defaults, registeredProviders) {
   const base = defaults && typeof defaults === "object" ? { ...defaults } : {};
   if (typeof raw !== "string" || !raw.trim()) return { route: base, explicit: {} };
   const trimmed = raw.trim();
@@ -69,7 +69,9 @@ function parseModelOption(raw, defaults) {
   if (slash > 0 && slash < trimmed.length - 1) {
     const provider = trimmed.slice(0, slash);
     const model = trimmed.slice(slash + 1);
-    return { route: { provider, model }, explicit: { provider, model } };
+    if (!registeredProviders || registeredProviders.size === 0 || registeredProviders.has(provider)) {
+      return { route: { provider, model }, explicit: { provider, model } };
+    }
   }
   return { route: { ...base, model: trimmed }, explicit: { model: trimmed } };
 }
@@ -132,12 +134,15 @@ function boot(ctx) {
   };
 
   const resolveRoute = async (modelOpt, effortOpt, fallback) => {
-    const { route, explicit } = parseModelOption(modelOpt, fallback ?? defaultRoute());
+    const registered = typeof llm?.listProviders === "function"
+      ? new Set(llm.listProviders().map((p) => p?.id).filter((id) => typeof id === "string" && id.length > 0))
+      : null;
+    const { route, explicit } = parseModelOption(modelOpt, fallback ?? defaultRoute(), registered);
     if (typeof effortOpt === "string" && effortOpt.trim()) {
       route.reasoningEffort = effortOpt.trim();
       explicit.reasoningEffort = route.reasoningEffort;
     }
-    if ((explicit.provider !== undefined || explicit.reasoningEffort !== undefined) && typeof llm?.resolveCallConfig === "function") {
+    if ((explicit.provider !== undefined || explicit.model !== undefined || explicit.reasoningEffort !== undefined) && typeof llm?.resolveCallConfig === "function") {
       await llm.resolveCallConfig(route);
     }
     return { route, explicit };
@@ -506,10 +511,22 @@ function boot(ctx) {
       return { accepted: true, messageId };
     },
 
-    ["turn/cancel"](params) {
+    async ["turn/cancel"](params) {
       const { agent } = owned(params.sessionId);
       if (agent.status !== "idle") {
         agent.cancel({ kind: "user" }, { keepInbox: false });
+        if (typeof agent.whenIdle === "function") {
+          const waitMs = Math.min(Math.max(500, Number(params?.timeoutMs) || 5000), 15000);
+          let timer;
+          try {
+            await Promise.race([
+              agent.whenIdle(),
+              new Promise((resolve) => { timer = setTimeout(resolve, waitMs); }),
+            ]);
+          } catch {} finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        }
       }
       return {};
     },

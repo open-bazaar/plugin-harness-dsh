@@ -266,6 +266,7 @@ local function new_turn_stream(connection, turn, stream_id, timeout_ms, model)
 		timeout_ms = timeout_ms,
 		model = model,
 		provider_turn_id = nil,
+		turn_started = false,
 		finished = false,
 		initial_error = nil,
 		tool_calls = {},
@@ -334,32 +335,37 @@ function TurnStream:read_event()
 			local method <const> = packet.method
 			local ts = values.opt(params.emittedAtMs) or bcn.now()
 			if method == "agent/stream" then
-				local frame = values.is_table(params.frame) and params.frame or EMPTY
-				local chunk = values.is_table(frame.chunk) and frame.chunk or EMPTY
-				local ctype <const> = values.opt(chunk.type)
-				if ctype == "text-delta" and values.is_string(chunk.text) and chunk.text ~= "" then
-					return self:output({
-						type = "content.delta",
-						kind = "agent_message",
-						text = chunk.text,
-					}, "agent/assistant-stream", ts)
-				elseif ctype == "reasoning-delta" and values.is_string(chunk.text) and chunk.text ~= "" then
-					return self:output({
-						type = "content.delta",
-						kind = "reasoning_text",
-						text = chunk.text,
-					}, "agent/assistant-stream", ts)
+				if self.turn_started then
+					local frame = values.is_table(params.frame) and params.frame or EMPTY
+					local chunk = values.is_table(frame.chunk) and frame.chunk or EMPTY
+					local ctype <const> = values.opt(chunk.type)
+					if ctype == "text-delta" and values.is_string(chunk.text) and chunk.text ~= "" then
+						return self:output({
+							type = "content.delta",
+							kind = "agent_message",
+							text = chunk.text,
+						}, "agent/assistant-stream", ts)
+					elseif ctype == "reasoning-delta" and values.is_string(chunk.text) and chunk.text ~= "" then
+						return self:output({
+							type = "content.delta",
+							kind = "reasoning_text",
+							text = chunk.text,
+						}, "agent/assistant-stream", ts)
+					end
 				end
 			elseif method == "session/event" then
 				local ev = values.is_table(params.event) and params.event or EMPTY
 				local ev_type <const> = values.opt(ev.type)
 				local data = values.is_table(ev.data) and ev.data or EMPTY
 				if ev_type == "turn/start" then
+					self.turn_started = true
 					local turn_num = values.opt(data.turn)
 					if turn_num ~= nil then
 						self.provider_turn_id = tostring(turn_num)
 					end
 					return self:output({ type = "started", event_name = "dsh.turn.started" }, "turn/start", ts)
+				elseif not self.turn_started then
+					-- Discard any trailing events belonging to a previously cancelled turn.
 				elseif ev_type == "turn/end" then
 					self.finished = true
 					local reason_obj = data.reason
@@ -539,9 +545,14 @@ function TurnStream:close(timeout_ms)
 		and self.connection.session.provider_thread_id ~= nil
 	finish_stream(self)
 	if should_cancel then
+		local budget <const> = timeout_ms ~= nil and timeout_ms or self.timeout_ms
 		pcall(self.connection.server.request, self.connection.server, "turn/cancel", {
 			sessionId = self.connection.session.provider_thread_id,
-		}, timeout_ms ~= nil and timeout_ms or self.timeout_ms)
+			timeoutMs = budget,
+		}, budget)
+		if self.connection.server ~= nil then
+			self.connection.server.events:clear()
+		end
 	end
 end
 
@@ -780,6 +791,7 @@ function DshHarness:start_turn(session, turn, stream_id, timeout_ms)
 	if connection.stream ~= nil and not connection.stream.finished then
 		error("The DSH session already owns an active turn", 0)
 	end
+	connection.server.events:clear()
 	local stream = new_turn_stream(connection, turn, stream_id, budget, connection.model or self.model)
 	connection.stream = stream
 	if connection.source ~= nil then

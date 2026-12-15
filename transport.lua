@@ -48,6 +48,23 @@ function EventQueue:wake()
 	end
 end
 
+function EventQueue:clear()
+	local err_item = nil
+	for i = self.head, self.tail do
+		local item = self[i]
+		self[i] = nil
+		if err_item == nil and type(item) == "table" and item.__transport_error ~= nil then
+			err_item = item
+		end
+	end
+	if err_item ~= nil then
+		self[1] = err_item
+		self.head, self.tail = 1, 1
+	else
+		self.head, self.tail = 1, 0
+	end
+end
+
 function EventQueue:pop_wait(stop_fn, state)
 	while true do
 		if stop_fn ~= nil and stop_fn() then
