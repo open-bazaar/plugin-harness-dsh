@@ -19,7 +19,6 @@ local DEFAULT_SHUTDOWN_TIMEOUT_SEC <const> = 5
 local DEFAULT_RECONCILE_TIMEOUT_MS <const> = 60000
 local DEFAULT_BACKGROUND_TIMEOUT_MS <const> = 60000
 local FORCE_CLOSE_WAIT_MS <const> = 500
-local INIT_ATTEMPTS <const> = 2
 local RECONCILE_ATTEMPTS <const> = 2
 local WATCH_FILES <const> = { "AGENTS.md" }
 
@@ -635,37 +634,25 @@ function Connection:open(deadline)
 		env.DEEPSEEK_API_KEY = self.owner.api_key
 	end
 	local startup_deadline <const> = math.min(deadline, bcn.monotonic_ms() + self.owner.startup_timeout_ms)
-	for attempt = 1, INIT_ATTEMPTS do
-		local remaining <const> = startup_deadline - bcn.monotonic_ms()
-		if remaining <= 0 then
-			error(errors.timeout("DSH bridge startup timed out"), 0)
-		end
-		self.source = source_mod.new({
-			agent_id = self.owner.input.agent_id,
-			harness = PROVIDER,
-			session_id = self.request.id,
-			provider_session_id = self.session.provider_thread_id,
-		})
-		local ok, srv = pcall(transport.start,
-			self.request.workspace,
-			env,
-			function(packet)
-				return self:answer(packet)
-			end,
-			remaining,
-			self.source,
-			startup_deadline
-		)
-		if ok then
-			self.server = srv
-			self:start_watch()
-			return
-		end
-		if not errors.is(srv, "TimeoutError") or attempt == INIT_ATTEMPTS or (startup_deadline - bcn.monotonic_ms()) <= 0 then
-			error(srv, 0)
-		end
-		bcn.log.warning("Retrying DSH bridge startup for session %s after timeout", tostring(self.session.id))
+	if (startup_deadline - bcn.monotonic_ms()) <= 0 then
+		error(errors.timeout("DSH bridge startup timed out"), 0)
 	end
+	self.source = source_mod.new({
+		agent_id = self.owner.input.agent_id,
+		harness = PROVIDER,
+		session_id = self.request.id,
+		provider_session_id = self.session.provider_thread_id,
+	})
+	self.server = transport.start(
+		self.request.workspace,
+		env,
+		function(packet)
+			return self:answer(packet)
+		end,
+		startup_deadline,
+		self.source
+	)
+	self:start_watch()
 end
 
 local DshHarness <const> = {}
@@ -687,7 +674,7 @@ function runtime_mod.new(input, options)
 	if api_key == "" then
 		api_key = nil
 	end
-	return setmetatable({
+	local self <const> = setmetatable({
 		input = input,
 		agent_address = ".agent." .. input.agent_id,
 		startup_timeout_ms = values.clamp_timeout_ms(startup_sec * 1000, DEFAULT_STARTUP_TIMEOUT_MS),
@@ -698,7 +685,12 @@ function runtime_mod.new(input, options)
 		connections = {},
 		sessions = {},
 		closing = {},
+		on_server_closed = nil,
 	}, DshHarness)
+	self.on_server_closed = function()
+		self:prune_closing()
+	end
+	return self
 end
 
 function DshHarness:close_connection(connection, timeout_ms)
@@ -709,10 +701,11 @@ function DshHarness:close_connection(connection, timeout_ms)
 	if connection.server == nil then
 		return nil
 	end
+	self:prune_closing()
 	local server = connection.server
 	connection.server = nil
-	server:close(timeout_ms, false)
 	self.closing[#self.closing + 1] = server
+	server:close(timeout_ms, false, self.on_server_closed)
 	return server
 end
 

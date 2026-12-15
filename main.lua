@@ -30,7 +30,7 @@ end
 
 local quit <const> = bcn.quit
 bcn.quit = function()
-	pcall(bridge.begin_shutdown)
+	bridge.mark_shutting_down()
 	local current_harness = harness
 	harness = nil
 	if current_harness ~= nil then

@@ -8,13 +8,10 @@ local values <const> = require "values"
 local transport <const> = {}
 
 local EMPTY <const> = values.EMPTY
-local DEFAULT_TIMEOUT_MS <const> = 60000
 local FORCE_CLOSE_WAIT_MS <const> = 500
 local DISPOSE_TIMEOUT_MS <const> = 2000
 local JSONRPC_INTERNAL_ERROR <const> = -32603
 
--- Serialize concurrent DSH launches within this plugin instance while the profile initializes.
-local startup_queue <const> = bcn.newqueue()
 local active_servers <const> = {}
 
 local EventQueue <const> = {}
@@ -97,7 +94,7 @@ local function remaining_ms(deadline)
 	return deadline - bcn.monotonic_ms()
 end
 
-local function spawn_locked(workspace, environment, handler, timeout_ms, source, deadline)
+function transport.start(workspace, environment, handler, deadline, source)
 	if bridge.is_shutting_down() then
 		error(errors.unavailable("DSH plugin is shutting down"), 0)
 	end
@@ -139,7 +136,6 @@ local function spawn_locked(workspace, environment, handler, timeout_ms, source,
 		proc = proc,
 		overlay = overlay,
 		handler = handler,
-		timeout_ms = timeout_ms,
 		source = source,
 		pending = {},
 		requests = {},
@@ -162,6 +158,7 @@ local function spawn_locked(workspace, environment, handler, timeout_ms, source,
 		close_started = false,
 		close_done = false,
 		close_waiters = {},
+		on_close_done = nil,
 		source_closed = false,
 	}, BridgeServer)
 	active_servers[self] = true
@@ -179,27 +176,21 @@ local function spawn_locked(workspace, environment, handler, timeout_ms, source,
 	local wait_budget <const> = remaining_ms(deadline)
 	local ready_ok, ready_err = pcall(self.wait_ready, self, wait_budget)
 	if not ready_ok then
-		-- Kill immediately on startup failure/timeout so we do not extend caller deadline with a graceful wait.
-		self:force_kill()
-		self:close(FORCE_CLOSE_WAIT_MS, true)
+		-- Remove the overlay immediately and terminate the child asynchronously so caller deadline is respected.
+		self:abort_async()
 		error(ready_err, 0)
 	end
 	if bridge.is_shutting_down() then
 		self:force_kill()
-		self:close(FORCE_CLOSE_WAIT_MS, true)
+		self:wait_exit(FORCE_CLOSE_WAIT_MS)
+		self:finish_close()
 		error(errors.unavailable("DSH plugin is shutting down"), 0)
 	end
 	return self
 end
 
-function transport.start(workspace, environment, handler, timeout_ms, source, deadline)
-	local budget <const> = values.clamp_timeout_ms(timeout_ms, DEFAULT_TIMEOUT_MS)
-	local eff_deadline <const> = deadline or (bcn.monotonic_ms() + budget)
-	return startup_queue(spawn_locked, workspace, environment, handler, budget, source, eff_deadline)
-end
-
 function transport.shutdown()
-	bridge.begin_shutdown()
+	bridge.mark_shutting_down()
 	local servers = {}
 	for srv in pairs(active_servers) do
 		servers[#servers + 1] = srv
@@ -211,7 +202,7 @@ function transport.shutdown()
 		servers[i]:wait_exit(FORCE_CLOSE_WAIT_MS)
 		active_servers[servers[i]] = nil
 	end
-	bridge.begin_shutdown()
+	bridge.cleanup_overlays()
 end
 
 function BridgeServer:wake_ready(err)
@@ -332,10 +323,10 @@ function BridgeServer:write(packet, allow_closed)
 end
 
 local function send_request(self, method, params, timeout_ms, allow_closed)
-	local budget <const> = timeout_ms ~= nil and timeout_ms or self.timeout_ms
-	if budget <= 0 then
+	if timeout_ms <= 0 then
 		error(errors.timeout("DSH request timed out: " .. tostring(method)), 0)
 	end
+	local deadline <const> = bcn.monotonic_ms() + timeout_ms
 	self.sequence = self.sequence + 1
 	local id <const> = self.sequence
 	local waiter <const> = {
@@ -353,9 +344,12 @@ local function send_request(self, method, params, timeout_ms, allow_closed)
 		error(write_err, 0)
 	end
 	if not waiter.done then
-		waiter.waiting = true
-		bcn.sleep(budget, waiter.co)
-		waiter.waiting = false
+		local remaining <const> = deadline - bcn.monotonic_ms()
+		if remaining > 0 then
+			waiter.waiting = true
+			bcn.sleep(remaining, waiter.co)
+			waiter.waiting = false
+		end
 		if not waiter.done then
 			waiter.done = true
 			waiter.ok = false
@@ -601,11 +595,53 @@ end
 
 function BridgeServer:force_kill()
 	self.closed = true
-	self:close_stdin()
+	self.stdin_closed = true
 	if not self.exited then
 		pcall(self.proc.kill, self.proc)
 	end
 	bridge.remove_overlay(self.overlay)
+end
+
+function BridgeServer:finish_close()
+	active_servers[self] = nil
+	bridge.remove_overlay(self.overlay)
+	self:fail(errors.unavailable("DSH bridge was closed"))
+	self:close_source(self.exit_code)
+	self.close_done = true
+	local cb = self.on_close_done
+	self.on_close_done = nil
+	if cb ~= nil then
+		pcall(cb, self)
+	end
+	local waiters = self.close_waiters
+	self.close_waiters = {}
+	for i = 1, #waiters do
+		local w = waiters[i]
+		if w.waiting then
+			w.waiting = false
+			bcn.wakeup(w.co)
+		end
+	end
+end
+
+function BridgeServer:abort_async()
+	self.closed = true
+	self.stdin_closed = true
+	for _, state in pairs(self.requests) do
+		state.cancelled = true
+	end
+	self.requests = {}
+	bridge.remove_overlay(self.overlay)
+	if not self.close_started then
+		self.close_started = true
+		bcn.fork(function()
+			if not self.exited then
+				pcall(self.proc.kill, self.proc)
+			end
+			self:wait_exit(FORCE_CLOSE_WAIT_MS)
+			self:finish_close()
+		end)
+	end
 end
 
 function BridgeServer:wait_close(wait_ms)
@@ -629,14 +665,21 @@ function BridgeServer:wait_close(wait_ms)
 	return self.close_done
 end
 
-function BridgeServer:close(timeout_ms, wait)
+function BridgeServer:close(timeout_ms, wait, on_done)
+	if on_done ~= nil then
+		if self.close_done then
+			pcall(on_done, self)
+		else
+			self.on_close_done = on_done
+		end
+	end
 	local should_dispose = not self.closed and self.ready and not self.exited and self.error == nil
 	self.closed = true
 	for _, state in pairs(self.requests) do
 		state.cancelled = true
 	end
 	self.requests = {}
-	local budget <const> = timeout_ms ~= nil and timeout_ms or self.timeout_ms
+	local budget <const> = timeout_ms
 	if not self.close_started then
 		self.close_started = true
 		bcn.fork(function()
@@ -663,20 +706,7 @@ function BridgeServer:close(timeout_ms, wait)
 					self:wait_exit(FORCE_CLOSE_WAIT_MS)
 				end
 			end)
-			active_servers[self] = nil
-			bridge.remove_overlay(self.overlay)
-			self:fail(errors.unavailable("DSH bridge was closed"))
-			self:close_source(self.exit_code)
-			self.close_done = true
-			local waiters = self.close_waiters
-			self.close_waiters = {}
-			for i = 1, #waiters do
-				local w = waiters[i]
-				if w.waiting then
-					w.waiting = false
-					bcn.wakeup(w.co)
-				end
-			end
+			self:finish_close()
 		end)
 	end
 	if wait ~= false then

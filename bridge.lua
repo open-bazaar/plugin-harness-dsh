@@ -58,25 +58,38 @@ function formatModel(route) {
   return route.model;
 }
 
-function parseModelOption(raw, defaults, registeredProviders) {
-  const base = defaults && typeof defaults === "object" ? { ...defaults } : {};
-  if (typeof raw !== "string" || !raw.trim()) return { route: base, explicit: {} };
-  const trimmed = raw.trim();
-  const slash = trimmed.indexOf("/");
-  if (slash > 0 && slash < trimmed.length - 1) {
-    const provider = trimmed.slice(0, slash);
-    const model = trimmed.slice(slash + 1);
-    if (!registeredProviders || registeredProviders.size === 0 || registeredProviders.has(provider)) {
-      return { route: { provider, model }, explicit: { provider, model } };
+function resolveRoute(llm, defaults, modelOpt, effortOpt, fallback) {
+  const base = fallback && typeof fallback === "object"
+    ? { ...fallback }
+    : (defaults && typeof defaults === "object" ? { ...defaults } : {});
+  const trimmedModel = typeof modelOpt === "string" ? modelOpt.trim() : "";
+  const trimmedEffort = typeof effortOpt === "string" ? effortOpt.trim() : "";
+  let route = base;
+  if (trimmedModel) {
+    const slash = trimmedModel.indexOf("/");
+    let matchedProvider = false;
+    if (slash > 0 && slash < trimmedModel.length - 1) {
+      const provider = trimmedModel.slice(0, slash);
+      const model = trimmedModel.slice(slash + 1);
+      const registered = typeof llm?.listProviders === "function"
+        ? new Set(llm.listProviders().map((p) => p?.id).filter((id) => typeof id === "string" && id.length > 0))
+        : null;
+      if (!registered || registered.size === 0 || registered.has(provider)) {
+        route = { provider, model };
+        matchedProvider = true;
+      }
+    }
+    if (!matchedProvider) {
+      route = {
+        ...(typeof base.provider === "string" && base.provider ? { provider: base.provider } : {}),
+        model: trimmedModel,
+      };
     }
   }
-  return {
-    route: {
-      ...(typeof base.provider === "string" && base.provider ? { provider: base.provider } : {}),
-      model: trimmed,
-    },
-    explicit: { model: trimmed },
-  };
+  if (trimmedEffort) {
+    route.reasoningEffort = trimmedEffort;
+  }
+  return { route, explicit: Boolean(trimmedModel || trimmedEffort) };
 }
 
 export function apply(ctx) {
@@ -135,19 +148,12 @@ function boot(ctx) {
     return typeof defaults?.currentSelection === "function" ? defaults.currentSelection() : {};
   };
 
-  const resolveRoute = async (modelOpt, effortOpt, fallback) => {
-    const registered = typeof llm?.listProviders === "function"
-      ? new Set(llm.listProviders().map((p) => p?.id).filter((id) => typeof id === "string" && id.length > 0))
-      : null;
-    const { route, explicit } = parseModelOption(modelOpt, fallback ?? defaultRoute(), registered);
-    if (typeof effortOpt === "string" && effortOpt.trim()) {
-      route.reasoningEffort = effortOpt.trim();
-      explicit.reasoningEffort = route.reasoningEffort;
-    }
-    if ((explicit.provider !== undefined || explicit.model !== undefined || explicit.reasoningEffort !== undefined) && typeof llm?.resolveCallConfig === "function") {
+  const selectRoute = async (modelOpt, effortOpt, fallback) => {
+    const { route, explicit } = resolveRoute(llm, defaultRoute(), modelOpt, effortOpt, fallback);
+    if (explicit && typeof llm?.resolveCallConfig === "function") {
       await llm.resolveCallConfig(route);
     }
-    return { route, explicit };
+    return route;
   };
 
   const agentId = (agent) => agent?.id ?? agent?.session?.header?.id;
@@ -377,7 +383,7 @@ function boot(ctx) {
     },
 
     async ["session/create"](params) {
-      const { route } = await resolveRoute(params?.model, params?.effort);
+      const route = await selectRoute(params?.model, params?.effort);
       const fsSvc = ctx.get("fs");
       let cwd = params?.cwd;
       if (typeof cwd === "string" && cwd && typeof fsSvc?.resolve === "function" && typeof fsSvc?.processPath === "function") {
@@ -405,16 +411,16 @@ function boot(ctx) {
 
     async ["session/resume"](params) {
       const fallback = defaultRoute();
-      const hasExplicitModel = typeof params?.model === "string" && params.model.trim().length > 0;
-      const hasExplicitEffort = typeof params?.effort === "string" && params.effort.trim().length > 0;
+      const modelOpt = typeof params?.model === "string" ? params.model.trim() : "";
+      const effortOpt = typeof params?.effort === "string" ? params.effort.trim() : "";
       const handle = await agents.resume({
         resumeSessionId: params.sessionId,
         agentOptions: fallback,
         setup: async (agentCtx, agent) => {
           configureSession(agentCtx, params ?? {});
-          if (hasExplicitModel || hasExplicitEffort) {
+          if (modelOpt || effortOpt) {
             const base = agent.model?.current?.() ?? fallback;
-            const { route } = await resolveRoute(params?.model, params?.effort, base);
+            const route = await selectRoute(modelOpt, effortOpt, base);
             if (typeof agent.model?.select === "function" && route.provider && route.model) {
               agent.model.select(route);
             }
@@ -569,25 +575,35 @@ function bridge.is_shutting_down()
 	return shutting_down
 end
 
+function bridge.mark_shutting_down()
+	shutting_down = true
+end
+
+local function remove_path(path)
+	local ok, err = pcall(fs.remove, path)
+	return ok or errors.io_code(err) == "not_found"
+end
+
 local function remove_overlay_locked(overlay)
-	if overlay == nil then
+	if overlay == nil or overlay.removed then
 		return
 	end
-	if overlay.removed and not shutting_down then
-		return
+	local done = true
+	if overlay.wrote_patch then
+		done = remove_path(overlay.patch_abs) and done
 	end
-	overlay.removed = true
-	active_overlays[overlay] = nil
-	pcall(fs.remove, overlay.patch_abs)
-	pcall(fs.remove, overlay.bridge_abs)
-	pcall(fs.remove, overlay.dir_abs)
+	if overlay.wrote_bridge then
+		done = remove_path(overlay.bridge_abs) and done
+		done = remove_path(overlay.dir_abs) and done
+	end
+	if done then
+		overlay.removed = true
+		active_overlays[overlay] = nil
+	end
 end
 
 function bridge.remove_overlay(overlay)
-	if overlay == nil then
-		return
-	end
-	if overlay.removed and not shutting_down then
+	if overlay == nil or overlay.removed then
 		return
 	end
 	overlay_queue(remove_overlay_locked, overlay)
@@ -603,33 +619,55 @@ local function cleanup_all_locked()
 	end
 end
 
-function bridge.begin_shutdown()
+function bridge.cleanup_overlays()
 	shutting_down = true
 	overlay_queue(cleanup_all_locked)
 end
 
+local PATCH_INSERT_ENTRY <const> = { id = "bcn-dsh-bridge", name = "" }
+local PATCH_ITEMS <const> = {
+	{ id = "sdk-jsonrpc-server", disabled = true },
+	{ id = "schedule", disabled = true },
+	{ id = "tool-schedule", disabled = true },
+	{ id = "goal", disabled = true },
+	{ id = "goal-round-driver", disabled = true },
+	{ id = "command-goal", disabled = true },
+	{ id = "tool-goal", disabled = true },
+	{ id = "subagent", disabled = true },
+	{ id = "subagent-spawn-in-process", disabled = true },
+	{ id = "subagent-fork-in-process", disabled = true },
+	{ id = "tool-subagent", disabled = true },
+	{ id = "tool-subagent-fork", disabled = true },
+	{ id = "tool-subagent-control", disabled = true },
+	{ id = "agent-team", disabled = true },
+	{ id = "tool-agent-team", disabled = true },
+	{ id = "tool-workflow", disabled = true },
+	{ id = "workflow-ptc", disabled = true },
+	{ id = "ptc-runtime", disabled = true },
+	{ id = "tool-ask-user", disabled = true },
+	{ id = "present", disabled = true },
+	{ id = "action-cards", disabled = true },
+	{ id = "creation-recommendations", disabled = true },
+	{ id = "plugin-recommendations", disabled = true },
+	{ id = "tool-jobs", config = { completionDelivery = "quiet" } },
+	{ insert = { PATCH_INSERT_ENTRY } },
+}
+
 local function write_overlay_locked(overlay, bridge_uri)
 	if shutting_down then
-		remove_overlay_locked(overlay)
+		overlay.removed = true
+		active_overlays[overlay] = nil
 		error(errors.unavailable("DSH plugin is shutting down"), 0)
 	end
 	local ok, err = pcall(function()
+		overlay.wrote_bridge = true
 		fs.write(overlay.bridge_abs, bridge.SOURCE)
 		if shutting_down then
 			error(errors.unavailable("DSH plugin is shutting down"), 0)
 		end
-		local patch <const> = bcn.json.encode({
-			{ id = "sdk-jsonrpc-server", disabled = true },
-			{ id = "schedule", disabled = true },
-			{ id = "tool-schedule", disabled = true },
-			{ id = "tool-ask-user", disabled = true },
-			{ id = "present", disabled = true },
-			{ id = "action-cards", disabled = true },
-			{ id = "creation-recommendations", disabled = true },
-			{ id = "plugin-recommendations", disabled = true },
-			{ id = "tool-jobs", config = { completionDelivery = "quiet" } },
-			{ insert = { { id = "bcn-dsh-bridge", name = bridge_uri } } },
-		})
+		PATCH_INSERT_ENTRY.name = bridge_uri
+		local patch <const> = bcn.json.encode(PATCH_ITEMS)
+		overlay.wrote_patch = true
 		fs.write(overlay.patch_abs, patch)
 		if shutting_down then
 			error(errors.unavailable("DSH plugin is shutting down"), 0)
@@ -656,6 +694,8 @@ function bridge.write_overlay(workspace)
 		dir_abs = dir_abs,
 		bridge_abs = bridge_abs,
 		patch_abs = patch_abs,
+		wrote_bridge = false,
+		wrote_patch = false,
 		removed = false,
 	}
 	-- Register ownership before the first yielding write so shutdown cleans it up even mid-write.

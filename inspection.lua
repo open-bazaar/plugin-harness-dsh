@@ -95,7 +95,7 @@ function inspection.inspect(workspace, timeout_ms)
 		if remaining <= 0 then
 			error(errors.timeout("DSH inspect timed out"), 0)
 		end
-		server = transport.start(workspace, EMPTY, approval.decline, remaining, nil, deadline)
+		server = transport.start(workspace, EMPTY, approval.decline, deadline, nil)
 		remaining = deadline - bcn.monotonic_ms()
 		if remaining <= 0 then
 			error(errors.timeout("DSH inspect timed out"), 0)
@@ -169,7 +169,11 @@ function inspection.inspect(workspace, timeout_ms)
 	end)
 
 	if server ~= nil then
-		pcall(server.close, server, 5000, true)
+		if ok then
+			pcall(server.close, server, 5000, true)
+		else
+			pcall(server.abort_async, server)
+		end
 	end
 
 	return {
