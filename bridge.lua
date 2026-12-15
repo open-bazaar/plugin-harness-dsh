@@ -16,7 +16,7 @@ local shutting_down = false
 bridge.SOURCE = [[import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
-export const name = "bcn-dsh-bridge";
+export const name = "bcn-dsh-rpc-server";
 
 const FORWARDED_EVENTS = new Set([
   "turn/start",
@@ -348,8 +348,11 @@ function boot(ctx) {
   });
 
   ctx.on("tools/result", (exec, result) => {
+    if (typeof exec?.callId === "string") {
+      callArgs.delete(exec.callId);
+    }
     const sid = agentId(exec?.agent);
-    if (sid === undefined || !handles.has(sid) || typeof exec.callId !== "string") return;
+    if (sid === undefined || !handles.has(sid) || typeof exec?.callId !== "string") return;
     const val = result?.value;
     if (val && typeof val === "object") {
       const meta = {};
@@ -363,6 +366,12 @@ function boot(ctx) {
   });
 
   ctx.on("session/event", (session, event) => {
+    if (event?.type === "tool/result") {
+      const callId = event.data?.message?.toolCallId;
+      if (typeof callId === "string") {
+        callArgs.delete(callId);
+      }
+    }
     const sid = session?.header?.id;
     if (sid === undefined || !handles.has(sid)) return;
     const active = activeTurns.get(sid);
@@ -378,7 +387,6 @@ function boot(ctx) {
     if (event?.type === "tool/result") {
       const callId = event.data?.message?.toolCallId;
       if (typeof callId === "string") {
-        callArgs.delete(callId);
         toolMeta = callMeta.get(callId);
         callMeta.delete(callId);
       }
@@ -772,7 +780,7 @@ function bridge.cleanup_overlays()
 	overlay_queue(cleanup_all_locked)
 end
 
-local PATCH_INSERT_ENTRY <const> = { id = "bcn-dsh-bridge", name = "" }
+local PATCH_INSERT_ENTRY <const> = { id = "bcn-dsh-rpc-server", name = "" }
 local PATCH_ITEMS <const> = {
 	{ id = "sdk-jsonrpc-server", disabled = true },
 	{ id = "tool-ask-user", disabled = true },

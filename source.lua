@@ -90,11 +90,13 @@ function SourceAudit:publish(data, direction, packet, known_id, known_method, kn
 			pkt_method = values.opt(packet.method)
 			pkt_id = values.opt(packet.id)
 		end
+		local matched = false
 		if pkt_method == nil and pkt_id ~= nil then
 			local saved = pending[pkt_id]
 			if saved ~= nil then
 				pending[pkt_id] = nil
 				ctx = saved
+				matched = true
 			end
 		end
 
@@ -106,7 +108,9 @@ function SourceAudit:publish(data, direction, packet, known_id, known_method, kn
 		else
 			ctx = fill_ctx(ctx)
 		end
-		ctx.turn_id = self.turn_id or ctx.turn_id
+		if not matched then
+			ctx.turn_id = self.turn_id or ctx.turn_id
+		end
 		ctx.provider_session_id = provider_session_id or ctx.provider_session_id
 
 		if track_reply then

@@ -992,6 +992,8 @@ function DshHarness:close()
 	if #closing == 0 then
 		return
 	end
+	-- Detach before yielding so on_server_closed -> prune_closing() cannot compact the table mid-iteration.
+	self.closing = {}
 	local deadline <const> = bcn.monotonic_ms() + self.shutdown_timeout_ms
 	for i = 1, #closing do
 		local remaining = deadline - bcn.monotonic_ms()
@@ -1006,7 +1008,6 @@ function DshHarness:close()
 			break
 		end
 	end
-	self.closing = {}
 end
 
 return runtime_mod
