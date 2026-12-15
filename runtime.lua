@@ -556,10 +556,12 @@ function TurnStream:close(timeout_ms)
 	finish_stream(self)
 	if should_cancel then
 		local budget <const> = timeout_ms ~= nil and timeout_ms or self.timeout_ms
-		pcall(self.connection.server.request, self.connection.server, "turn/cancel", {
+		local ok <const> = pcall(self.connection.server.request, self.connection.server, "turn/cancel", {
 			sessionId = self.connection.session.provider_thread_id,
 		}, budget)
-		if self.connection.server ~= nil then
+		if not ok then
+			self.connection.owner:close_connection(self.connection, self.connection.owner.shutdown_timeout_ms)
+		elseif self.connection.server ~= nil then
 			self.connection.server.events:clear()
 		end
 	end
