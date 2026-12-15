@@ -11,6 +11,7 @@ local inspection <const> = {}
 
 local EMPTY <const> = values.EMPTY
 local DEFAULT_INSPECT_TIMEOUT_MS <const> = 60000
+local CLOSE_TIMEOUT_MS <const> = 5000
 local VERSION_ARGS <const> = { "--version" }
 
 local SKILL_SOURCES <const> = {
@@ -170,7 +171,11 @@ function inspection.inspect(workspace, timeout_ms)
 
 	if server ~= nil then
 		if ok then
-			pcall(server.close, server, 5000, true)
+			pcall(server.close, server, CLOSE_TIMEOUT_MS, false)
+			local remaining <const> = deadline - bcn.monotonic_ms()
+			if remaining > 0 then
+				pcall(server.wait_close, server, math.min(CLOSE_TIMEOUT_MS, remaining))
+			end
 		else
 			pcall(server.abort_async, server)
 		end
