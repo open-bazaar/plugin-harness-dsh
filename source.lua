@@ -57,29 +57,36 @@ function SourceAudit:stderr(data)
 	payload.data = nil
 end
 
+local function track_request(self, direction, pkt_id, params, ctx)
+	local reply_dir <const> = direction == "sent" and "received" or "sent"
+	if not bcn.events.subscribed(EVENT_NAMES[reply_dir]) then
+		return nil
+	end
+	local provider_session_id <const> = values.opt(params.sessionId)
+	if provider_session_id ~= nil and self.context.provider_session_id == nil then
+		self.context.provider_session_id = provider_session_id
+	end
+	local saved <const> = values.copy_shallow(ctx)
+	saved.turn_id = self.turn_id or saved.turn_id
+	saved.provider_session_id = provider_session_id or saved.provider_session_id
+	self.requests[reply_dir][pkt_id] = saved
+	return saved
+end
+
 function SourceAudit:publish(data, direction, packet, known_id, known_method, known_params)
 	self.sequence = self.sequence + 1
 	local subscribed <const> = bcn.events.subscribed(EVENT_NAMES[direction])
-	local reply_dir <const> = direction == "sent" and "received" or "sent"
-	local reply_subscribed <const> = bcn.events.subscribed(EVENT_NAMES[reply_dir])
-	local pending = self.requests[direction]
+	local pending <const> = self.requests[direction]
 	if not subscribed then
 		if type(packet) == "table" then
-			local pkt_method = known_params == nil and values.opt(packet.method) or known_method
-			local pkt_id = known_params == nil and values.opt(packet.id) or known_id
+			local pkt_id <const> = known_params == nil and values.opt(packet.id) or known_id
 			if pkt_id ~= nil then
+				local pkt_method <const> = known_params == nil and values.opt(packet.method) or known_method
 				if pkt_method == nil then
 					pending[pkt_id] = nil
-				elseif reply_subscribed then
-					local params = known_params or (values.is_table(packet.params) and packet.params or EMPTY)
-					local provider_session_id = values.opt(params.sessionId)
-					if provider_session_id ~= nil and self.context.provider_session_id == nil then
-						self.context.provider_session_id = provider_session_id
-					end
-					local saved = values.copy_shallow(self.context)
-					saved.turn_id = self.turn_id or saved.turn_id
-					saved.provider_session_id = provider_session_id or saved.provider_session_id
-					self.requests[reply_dir][pkt_id] = saved
+				else
+					local params <const> = known_params or (values.is_table(packet.params) and packet.params or EMPTY)
+					track_request(self, direction, pkt_id, params, self.context)
 				end
 			end
 		end
@@ -89,42 +96,41 @@ function SourceAudit:publish(data, direction, packet, known_id, known_method, kn
 	local observed <const> = bcn.monotonic_ns()
 	local ctx = self.context
 	if type(packet) == "table" then
-		local params = known_params or (values.is_table(packet.params) and packet.params or EMPTY)
-		local result = values.is_table(packet.result) and packet.result or EMPTY
-		local provider_session_id = values.opt(params.sessionId) or values.opt(result.sessionId)
+		local pkt_id = known_id
+		local pkt_method = known_method
+		if known_params == nil then
+			pkt_id = values.opt(packet.id)
+			pkt_method = values.opt(packet.method)
+		end
+		local params <const> = known_params or (values.is_table(packet.params) and packet.params or EMPTY)
+		local result <const> = values.is_table(packet.result) and packet.result or EMPTY
+		local provider_session_id <const> = values.opt(params.sessionId) or values.opt(result.sessionId)
 		if provider_session_id ~= nil and self.context.provider_session_id == nil then
 			self.context.provider_session_id = provider_session_id
 		end
 
-		local pkt_method = known_method
-		local pkt_id = known_id
-		if known_params == nil then
-			pkt_method = values.opt(packet.method)
-			pkt_id = values.opt(packet.id)
-		end
-		local matched = false
-		if pkt_method == nil and pkt_id ~= nil then
-			local saved = pending[pkt_id]
-			if saved ~= nil then
-				pending[pkt_id] = nil
-				ctx = saved
-				matched = true
+		if pkt_method ~= nil and pkt_id ~= nil then
+			ctx = track_request(self, direction, pkt_id, params, ctx)
+			if ctx == nil then
+				ctx = fill_ctx(self.context)
+				ctx.turn_id = self.turn_id or ctx.turn_id
+				ctx.provider_session_id = provider_session_id or ctx.provider_session_id
 			end
-		end
-
-		local track_reply <const> = pkt_method ~= nil and pkt_id ~= nil and reply_subscribed
-		if track_reply then
-			ctx = values.copy_shallow(ctx)
 		else
+			local matched = false
+			if pkt_method == nil and pkt_id ~= nil then
+				local saved = pending[pkt_id]
+				if saved ~= nil then
+					pending[pkt_id] = nil
+					ctx = saved
+					matched = true
+				end
+			end
 			ctx = fill_ctx(ctx)
-		end
-		if not matched then
-			ctx.turn_id = self.turn_id or ctx.turn_id
-		end
-		ctx.provider_session_id = provider_session_id or ctx.provider_session_id
-
-		if track_reply then
-			self.requests[reply_dir][pkt_id] = ctx
+			if not matched then
+				ctx.turn_id = self.turn_id or ctx.turn_id
+			end
+			ctx.provider_session_id = provider_session_id or ctx.provider_session_id
 		end
 	end
 

@@ -218,7 +218,7 @@ local function add_usage(acc, last)
 	}
 end
 
-local function turn_end_failure(reason_obj)
+local function turn_end_failure(reason_obj, needs_reconciliation)
 	if not values.is_table(reason_obj) then
 		return {
 			reason = "protocol",
@@ -230,12 +230,13 @@ local function turn_end_failure(reason_obj)
 	if kind == "completed" then
 		return nil
 	end
+	local reconcile <const> = needs_reconciliation == true
 	if kind == "error" then
 		local err_obj = values.is_table(reason_obj.error) and reason_obj.error or EMPTY
 		return {
 			reason = "execution",
 			message = tostring(values.opt(err_obj.message) or "DSH turn failed"),
-			needs_reconciliation = false,
+			needs_reconciliation = reconcile,
 			code = values.opt(err_obj.code),
 		}
 	end
@@ -243,13 +244,13 @@ local function turn_end_failure(reason_obj)
 		return {
 			reason = "execution",
 			message = "DSH turn was cancelled",
-			needs_reconciliation = false,
+			needs_reconciliation = reconcile,
 		}
 	end
 	return {
 		reason = "execution",
 		message = "DSH turn ended with reason: " .. tostring(kind),
-		needs_reconciliation = false,
+		needs_reconciliation = reconcile,
 	}
 end
 
@@ -465,7 +466,7 @@ function TurnStream:read_event()
 					end
 					self.finished = true
 					local reason_obj = params.reason
-					local failure = turn_end_failure(reason_obj)
+					local failure = turn_end_failure(reason_obj, values.opt(params.needsReconciliation) == true)
 					local metadata = {
 						reason = values.is_table(reason_obj) and values.opt(reason_obj.kind) or nil,
 					}

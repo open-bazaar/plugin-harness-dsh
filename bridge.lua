@@ -178,11 +178,13 @@ function boot(ctx) {
   };
 
   const isGoalDriving = (agent) => {
-    if (!isGoalDriverActive()) return false;
     const goals = ctx.get("goals");
     if (typeof goals?.get !== "function") return false;
     const goal = goals.get(agent);
-    return goal !== undefined && goal.phase === "active" && goal.activation === "armed";
+    if (goal === undefined || goal.phase !== "active" || goal.activation !== "armed") {
+      return false;
+    }
+    return isGoalDriverActive();
   };
 
   const waitForGoalProgress = (agent, active) => new Promise((resolve) => {
@@ -258,12 +260,24 @@ function boot(ctx) {
         let reason;
         if (active.agentError !== undefined) {
           reason = { kind: "error", error: active.agentError.error };
+        } else if (active.endReason !== undefined && active.endReason.kind !== "completed") {
+          reason = active.endReason;
         } else if (active.goalStopped) {
           reason = { kind: "error", error: { message: "Goal execution stopped before reaching a terminal state." } };
         } else if (active.endReason !== undefined) {
           reason = active.endReason;
         } else {
           reason = { kind: "error", error: { message: "DSH turn ended without a terminal turn/end event" } };
+        }
+        let needsReconciliation = false;
+        if (reason.kind !== "completed" && typeof agent.inbox?.remove === "function") {
+          for (const id of active.messageIds) {
+            try {
+              agent.inbox.remove(id);
+            } catch {
+              needsReconciliation = true;
+            }
+          }
         }
         writeLine({
           method: "bridge/turnSettled",
@@ -272,6 +286,7 @@ function boot(ctx) {
             messageId: active.messageId,
             turn: active.turn,
             reason,
+            ...(needsReconciliation ? { needsReconciliation: true } : {}),
             emittedAtMs: Date.now(),
           },
         });
@@ -620,6 +635,7 @@ function boot(ctx) {
       const messageId = typeof params.messageId === "string" && params.messageId ? params.messageId : randomUUID();
       const active = {
         messageId,
+        messageIds: [messageId],
         turn: null,
         endReason: undefined,
         agentError: undefined,
@@ -652,6 +668,10 @@ function boot(ctx) {
         source: Object.freeze({ kind: "user" }),
       });
       agent.steer(message);
+      const active = activeTurns.get(params.sessionId);
+      if (active !== undefined) {
+        active.messageIds.push(messageId);
+      }
       return { accepted: true, messageId };
     },
 
@@ -670,31 +690,114 @@ function boot(ctx) {
           try { goals.disarm(agent); } catch {}
         }
       }
-      if (agent.status !== "idle") {
-        agent.cancel({ kind: "user" }, { keepInbox: false });
-      }
       const subagents = ctx.get("subagents");
-      if (typeof agents?.list === "function" && typeof subagents?.rootOf === "function") {
-        const descendants = [];
-        for (const candidate of agents.list()) {
-          if (candidate === agent) continue;
-          try {
-            if (subagents.rootOf(candidate) === agent) {
-              if (candidate.status !== "idle") {
+      const removeIds = new Set(active?.messageIds ?? []);
+      const isDescendant = (candidate) => {
+        if (candidate === agent || typeof subagents?.rootOf !== "function") return false;
+        try {
+          return subagents.rootOf(candidate) === agent;
+        } catch {
+          return false;
+        }
+      };
+      const cancelDescendants = () => {
+        let cancelledAny = false;
+        if (typeof agents?.list === "function" && typeof subagents?.rootOf === "function") {
+          for (const candidate of agents.list()) {
+            if (!isDescendant(candidate)) continue;
+            if (candidate.status !== "idle") {
+              try {
                 candidate.cancel({ kind: "parent" }, { keepInbox: false });
-              }
-              descendants.push(candidate);
+                cancelledAny = true;
+              } catch {}
             }
-          } catch {}
+          }
         }
-        if (descendants.length > 0) {
-          await Promise.allSettled(descendants.map((child) =>
-            typeof child.whenIdle === "function" ? child.whenIdle() : Promise.resolve()
-          ));
+        return cancelledAny;
+      };
+      const removeQueued = (id) => {
+        if (typeof agent.inbox?.remove !== "function") return;
+        try { agent.inbox.remove(id); } catch {}
+      };
+      const dropInternalNotice = (message) => {
+        const kind = message?.source?.kind;
+        if (kind === "subagent-settled" || kind === "agent" || kind === "goal") {
+          if (typeof message.id === "string") {
+            removeIds.add(message.id);
+            removeQueued(message.id);
+          }
         }
-      }
-      if (typeof agent.whenIdle === "function") {
-        try { await agent.whenIdle(); } catch {}
+      };
+      const clearPendingNotices = () => {
+        for (const id of removeIds) removeQueued(id);
+        for (const queue of [agent.inbox?.nextTurn, agent.inbox?.nextStep]) {
+          if (!Array.isArray(queue)) continue;
+          for (const message of [...queue]) {
+            dropInternalNotice(message);
+          }
+        }
+      };
+      const unsubs = [];
+      unsubs.push(ctx.on("agent/created", ({ agent: child }) => {
+        if (isDescendant(child)) {
+          try { child.cancel({ kind: "parent" }, { keepInbox: false }); } catch {}
+        }
+      }));
+      unsubs.push(ctx.on("agent/inbox/inserted", ({ agent: target, message }) => {
+        if (target === agent) {
+          dropInternalNotice(message);
+        }
+      }));
+      try {
+        if (agent.status !== "idle") {
+          agent.cancel({ kind: "user" }, { keepInbox: true });
+          clearPendingNotices();
+          cancelDescendants();
+          if (typeof agent.whenIdle === "function") {
+            try { await agent.whenIdle(); } catch {}
+          }
+        }
+        clearPendingNotices();
+        const drainLoop = async () => {
+          while (true) {
+            const cancelledAny = cancelDescendants();
+            clearPendingNotices();
+            const hadWork = typeof subagents?.waitForTreeWork === "function"
+              ? await subagents.waitForTreeWork(agent)
+              : false;
+            clearPendingNotices();
+            if (!cancelledAny && !hadWork) break;
+          }
+        };
+        if (typeof subagents?.waitForTreeWork === "function" && typeof agent.runMaintenance === "function") {
+          while (true) {
+            while (agent.status !== "idle") {
+              agent.cancel({ kind: "user" }, { keepInbox: true });
+              clearPendingNotices();
+              if (typeof agent.whenIdle === "function") {
+                try { await agent.whenIdle(); } catch {}
+              }
+            }
+            try {
+              await agent.runMaintenance(drainLoop);
+              break;
+            } catch {
+              if (agent.status === "idle") {
+                await drainLoop();
+                break;
+              }
+            }
+          }
+        } else {
+          await drainLoop();
+          if (typeof agent.whenIdle === "function") {
+            try { await agent.whenIdle(); } catch {}
+          }
+        }
+      } finally {
+        for (const off of unsubs) {
+          try { off(); } catch {}
+        }
       }
       return {};
     },

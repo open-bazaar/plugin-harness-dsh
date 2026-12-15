@@ -45,6 +45,6 @@ Run `bcn plugin show dsh` to list every option.
 
 The plugin runs `dsh --profile sdk` with a minimal runtime patch that preserves native DSH capabilities (including goals, subagents, skills, MCP servers, and background jobs) while disabling or omitting tools that conflict with BCN's non-interactive, host-managed turn lifecycle:
 
-- **`ask_user` (`tool-ask-user`)** — explicitly disabled because agents interact with users asynchronously through BCN channels (`bcc message send`) rather than blocking stdio prompts.
+- **`ask_user_question` (`tool-ask-user`)** — explicitly disabled because agents interact with users asynchronously through BCN channels (`bcc message send`) rather than blocking stdio prompts.
 - **`schedule_create`, `schedule_list`, `schedule_view`, `schedule_edit` (`dsh-schedule` / `tool-schedule`)** — not activated because the plugin replaces `sdk-jsonrpc-server` (which provides `sdkSessionActivation`) with its own stdio RPC server (`bcn-dsh-rpc-server`). Durable cross-turn reminders and wakeups are handled by BCN via `bcc reminder`.
 - **`tool-jobs`** — remains enabled, configured with `completionDelivery: "quiet"` so background job completions are tracked through BCN rather than injected unexpectedly.
