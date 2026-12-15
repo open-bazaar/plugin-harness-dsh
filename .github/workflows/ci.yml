@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@v0
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      setup-cli-script: |
+        npm install --global @deepseek-ai/dsh@latest
+        dsh --version
+      artifact-prefix: dsh-e2e

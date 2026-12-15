@@ -1,0 +1,6 @@
+{
+  "plugin.description": "使用 DeepSeek Harness (DSH) CLI 作为智能体运行时。",
+  "options.model.description": "传给 DSH 的模型标识，支持 provider/model 或模型名（可选；留空则使用 DSH 默认模型）。",
+  "options.effort.description": "传给 DSH 的推理强度档位（可选）。",
+  "options.api_key.description": "传给 DSH 作为 DEEPSEEK_API_KEY 的 DeepSeek API Key；也可用 api_key_env 指定存放密钥的环境变量名。"
+}

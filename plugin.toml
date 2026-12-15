@@ -1,0 +1,26 @@
+name = "dsh"
+version = "0.5.0-alpha.1"
+kind = "harness"
+main = "main.lua"
+description = "DeepSeek Harness (DSH) CLI as an agent's harness."
+
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
+[permissions]
+exec = ["dsh"]
+env = ["api_key"]
+
+[options.model]
+type = "string"
+description = "Model identifier passed to DSH as provider/model or a bare model name (optional; uses DSH default when omitted)."
+
+[options.effort]
+type = "string"
+description = "Reasoning effort level passed to DSH (optional)."
+
+[options.api_key]
+type = "string"
+write_only = true
+description = "DeepSeek API key passed to DSH as DEEPSEEK_API_KEY; api_key_env names an environment variable holding it instead."

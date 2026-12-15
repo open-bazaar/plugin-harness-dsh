@@ -1,0 +1,34 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release (defaults to v<plugin.toml version>)
+        required: false
+        type: string
+      dry_run:
+        description: Validate and package without publishing a GitHub Release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  # The tagged commit is already on main, where ci.yml ran the full suite.
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Package and Publish Plugin Release
+        uses: open-bazaar/release-bazaar-plugin@v0
+        with:
+          tag: ${{ inputs.tag }}
+          dry-run: ${{ inputs.dry_run || false }}

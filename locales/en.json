@@ -1,0 +1,6 @@
+{
+  "plugin.description": "DeepSeek Harness (DSH) CLI as an agent's harness.",
+  "options.model.description": "Model identifier passed to DSH as provider/model or a bare model name (optional; uses DSH default when omitted).",
+  "options.effort.description": "Reasoning effort level passed to DSH (optional).",
+  "options.api_key.description": "DeepSeek API key passed to DSH as DEEPSEEK_API_KEY; api_key_env names an environment variable holding it instead."
+}
