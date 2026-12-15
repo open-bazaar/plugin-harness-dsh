@@ -104,16 +104,6 @@ export function apply(ctx) {
   void (async () => {
     try {
       await loader.await();
-      const mcpManager = ctx.get("mcpManager");
-      if (typeof mcpManager?.whenSettled === "function") {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
-        try {
-          await mcpManager.whenSettled(controller.signal);
-        } catch {} finally {
-          clearTimeout(timer);
-        }
-      }
       boot(ctx);
     } catch (error) {
       writeLine({
@@ -130,6 +120,7 @@ function boot(ctx) {
   const llm = ctx.get("llm");
   const jobs = ctx.get("jobs");
   const handles = new Map();
+  const activeTurns = new Map();
   const callArgs = new Map();
   const callMeta = new Map();
   const pendingApprovals = new Map();
@@ -141,6 +132,129 @@ function boot(ctx) {
       throw new Error("Unknown DSH session: " + String(sessionId));
     }
     return handle;
+  };
+
+  const agentId = (agent) => agent?.id ?? agent?.session?.header?.id;
+
+  const ownedSessionId = (agent) => {
+    const sid = agentId(agent);
+    if (sid !== undefined && handles.has(sid)) return sid;
+    const subagents = ctx.get("subagents");
+    if (agent && typeof subagents?.rootOf === "function") {
+      try {
+        const rootSid = agentId(subagents.rootOf(agent));
+        if (rootSid !== undefined && handles.has(rootSid)) return rootSid;
+      } catch {}
+    }
+    return undefined;
+  };
+
+  const awaitMcpSettled = async (timeoutMs) => {
+    const mcpManager = ctx.get("mcpManager");
+    if (typeof mcpManager?.whenSettled !== "function") return;
+    const budget = Number(timeoutMs);
+    if (!Number.isFinite(budget) || budget <= 0) return;
+    const settleMs = Math.max(1, Math.floor(budget / 2));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), settleMs);
+    try {
+      await mcpManager.whenSettled(controller.signal);
+    } catch {
+      // Return partial server state when a server does not finish connecting within caller budget.
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const isGoalDriving = (agent) => {
+    const goals = ctx.get("goals");
+    if (typeof goals?.get !== "function") return false;
+    const goal = goals.get(agent);
+    return goal !== undefined && goal.phase === "active" && goal.activation === "armed";
+  };
+
+  const waitForGoalProgress = (agent, active) => new Promise((resolve) => {
+    if (active.cancelled || agent.status !== "idle" || !isGoalDriving(agent)) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const unsubs = [];
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (active.wake === finish) active.wake = null;
+      for (const off of unsubs) {
+        try { off(); } catch {}
+      }
+      resolve();
+    };
+    active.wake = finish;
+    unsubs.push(ctx.on("agent/status", ({ agent: subject, status }) => {
+      if (subject === agent && status !== "idle") finish();
+    }));
+    unsubs.push(ctx.on("goal/changed", ({ agent: subject }) => {
+      if (subject === agent) finish();
+    }));
+    unsubs.push(ctx.on("goal/activation-changed", ({ agent: subject }) => {
+      if (subject === agent) finish();
+    }));
+    unsubs.push(ctx.on("agent/disposed", ({ agent: subject }) => {
+      if (subject === agent) finish();
+    }));
+    if (active.cancelled || agent.status !== "idle" || !isGoalDriving(agent)) {
+      finish();
+    }
+  });
+
+  const settleTurn = async (sid, agent, active) => {
+    const subagents = ctx.get("subagents");
+    try {
+      while (!active.cancelled && handles.has(sid)) {
+        if (typeof agent.whenIdle === "function") {
+          await agent.whenIdle();
+        }
+        if (active.cancelled || !handles.has(sid)) break;
+        const idleSeq = agent.session?.seq;
+        if (typeof subagents?.waitForTreeWork === "function") {
+          const hadChildren = await subagents.waitForTreeWork(agent);
+          if (active.cancelled || !handles.has(sid)) break;
+          if (hadChildren || agent.status !== "idle" || agent.session?.seq !== idleSeq) {
+            continue;
+          }
+        }
+        if (isGoalDriving(agent)) {
+          await waitForGoalProgress(agent, active);
+          if (active.cancelled || !handles.has(sid)) break;
+          if (agent.status !== "idle" || agent.session?.seq !== idleSeq || isGoalDriving(agent)) {
+            continue;
+          }
+        }
+        if (agent.status === "idle" && agent.session?.seq === idleSeq) {
+          break;
+        }
+      }
+    } catch (error) {
+      if (!active.cancelled && active.endReason === undefined) {
+        active.endReason = { kind: "error", error: structuredError(error) };
+      }
+    } finally {
+      if (activeTurns.get(sid) === active) {
+        activeTurns.delete(sid);
+      }
+      if (!active.cancelled && handles.has(sid)) {
+        writeLine({
+          method: "bridge/turnSettled",
+          params: {
+            sessionId: sid,
+            messageId: active.messageId,
+            turn: active.turn,
+            reason: active.endReason ?? { kind: "completed" },
+            emittedAtMs: Date.now(),
+          },
+        });
+      }
+    }
   };
 
   const defaultRoute = () => {
@@ -155,8 +269,6 @@ function boot(ctx) {
     }
     return route;
   };
-
-  const agentId = (agent) => agent?.id ?? agent?.session?.header?.id;
 
   const configureSession = (agentCtx, params) => {
     const text = typeof params.instructions === "string" ? params.instructions.trim() : "";
@@ -189,17 +301,17 @@ function boot(ctx) {
 
   // Observe parsed arguments before approval so approval cards carry exact command/arguments.
   ctx.on("tools/pre-execute", (exec, next) => {
-    const sid = agentId(exec?.agent);
-    if (sid !== undefined && handles.has(sid) && typeof exec.callId === "string") {
+    const sid = ownedSessionId(exec?.agent);
+    if (sid !== undefined && typeof exec.callId === "string") {
       callArgs.set(exec.callId, exec.arguments);
     }
     return next();
   }, { prepend: true });
 
-  // Route native DSH approval asks to the BCN host over JSON-RPC.
+  // Route native DSH approval asks (including subagent descendants) to the BCN host over JSON-RPC.
   ctx.on("approval/request", (req, next) => {
-    const sid = agentId(req?.agent);
-    if (sid === undefined || !handles.has(sid)) {
+    const sid = ownedSessionId(req?.agent);
+    if (sid === undefined) {
       return next();
     }
     if (req.signal?.aborted) {
@@ -253,6 +365,15 @@ function boot(ctx) {
   ctx.on("session/event", (session, event) => {
     const sid = session?.header?.id;
     if (sid === undefined || !handles.has(sid)) return;
+    const active = activeTurns.get(sid);
+    if (active !== undefined) {
+      if (event?.type === "turn/start") {
+        active.turn = event.data?.turn ?? active.turn;
+        active.endReason = undefined;
+      } else if (event?.type === "turn/end") {
+        active.endReason = event.data?.reason;
+      }
+    }
     let toolMeta;
     if (event?.type === "tool/result") {
       const callId = event.data?.message?.toolCallId;
@@ -296,19 +417,8 @@ function boot(ctx) {
 
   const commands = {
     async inspect(params) {
+      await awaitMcpSettled(params?.timeoutMs);
       const mcpManager = ctx.get("mcpManager");
-      if (typeof mcpManager?.whenSettled === "function") {
-        const settleMs = Math.min(Math.max(1000, Math.floor((params?.timeoutMs ?? 15000) / 2)), 15000);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), settleMs);
-        try {
-          await mcpManager.whenSettled(controller.signal);
-        } catch {
-          // Return partial server state when a server times out on startup.
-        } finally {
-          clearTimeout(timer);
-        }
-      }
 
       const selected = defaultRoute();
       const models = [];
@@ -383,6 +493,7 @@ function boot(ctx) {
     },
 
     async ["session/create"](params) {
+      await awaitMcpSettled(params?.timeoutMs);
       const route = await selectRoute(params?.model, params?.effort);
       const fsSvc = ctx.get("fs");
       let cwd = params?.cwd;
@@ -410,6 +521,7 @@ function boot(ctx) {
     },
 
     async ["session/resume"](params) {
+      await awaitMcpSettled(params?.timeoutMs);
       const fallback = defaultRoute();
       const modelOpt = typeof params?.model === "string" ? params.model.trim() : "";
       const effortOpt = typeof params?.effort === "string" ? params.effort.trim() : "";
@@ -442,7 +554,20 @@ function boot(ctx) {
 
     ["turn/start"](params) {
       const { agent } = owned(params.sessionId);
+      const prev = activeTurns.get(params.sessionId);
+      if (prev !== undefined) {
+        prev.cancelled = true;
+        prev.wake?.();
+      }
       const messageId = typeof params.messageId === "string" && params.messageId ? params.messageId : randomUUID();
+      const active = {
+        messageId,
+        turn: null,
+        endReason: undefined,
+        cancelled: false,
+        wake: null,
+      };
+      activeTurns.set(params.sessionId, active);
       const message = Object.freeze({
         id: messageId,
         role: "user",
@@ -450,6 +575,7 @@ function boot(ctx) {
         source: Object.freeze({ kind: "user" }),
       });
       agent.followup(message);
+      void settleTurn(params.sessionId, agent, active);
       return { messageId };
     },
 
@@ -471,20 +597,28 @@ function boot(ctx) {
 
     async ["turn/cancel"](params) {
       const { agent } = owned(params.sessionId);
+      const active = activeTurns.get(params.sessionId);
+      if (active !== undefined) {
+        active.cancelled = true;
+        active.wake?.();
+        activeTurns.delete(params.sessionId);
+      }
+      const goals = ctx.get("goals");
+      if (typeof goals?.get === "function" && typeof goals?.disarm === "function") {
+        const goal = goals.get(agent);
+        if (goal?.activation === "armed") {
+          try { goals.disarm(agent); } catch {}
+        }
+      }
       if (agent.status !== "idle") {
         agent.cancel({ kind: "user" }, { keepInbox: false });
-        if (typeof agent.whenIdle === "function") {
-          const waitMs = Math.min(Math.max(500, Number(params?.timeoutMs) || 5000), 15000);
-          let timer;
-          try {
-            await Promise.race([
-              agent.whenIdle(),
-              new Promise((resolve) => { timer = setTimeout(resolve, waitMs); }),
-            ]);
-          } catch {} finally {
-            if (timer !== undefined) clearTimeout(timer);
-          }
-        }
+      }
+      const subagents = ctx.get("subagents");
+      if (typeof subagents?.drainDescendants === "function") {
+        try { await subagents.drainDescendants([agent]); } catch {}
+      }
+      if (typeof agent.whenIdle === "function") {
+        try { await agent.whenIdle(); } catch {}
       }
       return {};
     },
@@ -502,15 +636,24 @@ function boot(ctx) {
     },
 
     async dispose() {
+      for (const active of activeTurns.values()) {
+        active.cancelled = true;
+        active.wake?.();
+      }
+      activeTurns.clear();
       for (const finish of pendingApprovals.values()) {
         finish("cancelled");
       }
       pendingApprovals.clear();
       callArgs.clear();
       callMeta.clear();
-      const active = [...handles.values()];
+      const activeHandles = [...handles.values()];
       handles.clear();
-      await Promise.allSettled(active.map((handle) => handle.dispose()));
+      const subagents = ctx.get("subagents");
+      if (typeof subagents?.drainDescendants === "function" && activeHandles.length > 0) {
+        try { await subagents.drainDescendants(activeHandles.map((h) => h.agent)); } catch {}
+      }
+      await Promise.allSettled(activeHandles.map((handle) => handle.dispose()));
       if (typeof persistence?.flush === "function") {
         try { await persistence.flush(); } catch {}
       }
@@ -560,6 +703,11 @@ function boot(ctx) {
   }
 
   ctx.effect(() => () => {
+    for (const active of activeTurns.values()) {
+      active.cancelled = true;
+      active.wake?.();
+    }
+    activeTurns.clear();
     for (const finish of pendingApprovals.values()) {
       finish("cancelled");
     }
@@ -627,28 +775,7 @@ end
 local PATCH_INSERT_ENTRY <const> = { id = "bcn-dsh-bridge", name = "" }
 local PATCH_ITEMS <const> = {
 	{ id = "sdk-jsonrpc-server", disabled = true },
-	{ id = "schedule", disabled = true },
-	{ id = "tool-schedule", disabled = true },
-	{ id = "goal", disabled = true },
-	{ id = "goal-round-driver", disabled = true },
-	{ id = "command-goal", disabled = true },
-	{ id = "tool-goal", disabled = true },
-	{ id = "subagent", disabled = true },
-	{ id = "subagent-spawn-in-process", disabled = true },
-	{ id = "subagent-fork-in-process", disabled = true },
-	{ id = "tool-subagent", disabled = true },
-	{ id = "tool-subagent-fork", disabled = true },
-	{ id = "tool-subagent-control", disabled = true },
-	{ id = "agent-team", disabled = true },
-	{ id = "tool-agent-team", disabled = true },
-	{ id = "tool-workflow", disabled = true },
-	{ id = "workflow-ptc", disabled = true },
-	{ id = "ptc-runtime", disabled = true },
 	{ id = "tool-ask-user", disabled = true },
-	{ id = "present", disabled = true },
-	{ id = "action-cards", disabled = true },
-	{ id = "creation-recommendations", disabled = true },
-	{ id = "plugin-recommendations", disabled = true },
 	{ id = "tool-jobs", config = { completionDelivery = "quiet" } },
 	{ insert = { PATCH_INSERT_ENTRY } },
 }

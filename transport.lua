@@ -9,7 +9,6 @@ local transport <const> = {}
 
 local EMPTY <const> = values.EMPTY
 local FORCE_CLOSE_WAIT_MS <const> = 500
-local DISPOSE_TIMEOUT_MS <const> = 2000
 local JSONRPC_INTERNAL_ERROR <const> = -32603
 
 local active_servers <const> = {}
@@ -686,12 +685,14 @@ function BridgeServer:close(timeout_ms, wait, on_done)
 			pcall(function()
 				local started <const> = bcn.monotonic_ms()
 				if should_dispose then
-					local dispose_ms <const> = math.min(DISPOSE_TIMEOUT_MS, math.max(200, budget // 2))
-					pcall(send_request, self, "dispose", EMPTY, dispose_ms, true)
+					local dispose_ms <const> = budget // 2
+					if dispose_ms > 0 then
+						pcall(send_request, self, "dispose", EMPTY, dispose_ms, true)
+					end
 				end
 				self:close_stdin()
 				local elapsed = bcn.monotonic_ms() - started
-				local graceful = math.max(100, ((budget - elapsed) * 3) // 5)
+				local graceful = ((budget - elapsed) * 3) // 5
 				if not self:wait_exit(graceful) then
 					if not self.exited then
 						pcall(self.proc.kill, self.proc)

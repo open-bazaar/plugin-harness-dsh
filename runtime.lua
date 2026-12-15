@@ -357,34 +357,18 @@ function TurnStream:read_event()
 				local ev_type <const> = values.opt(ev.type)
 				local data = values.is_table(ev.data) and ev.data or EMPTY
 				if ev_type == "turn/start" then
-					self.turn_started = true
 					local turn_num = values.opt(data.turn)
 					if turn_num ~= nil then
 						self.provider_turn_id = tostring(turn_num)
 					end
-					return self:output({ type = "started", event_name = "dsh.turn.started" }, "turn/start", ts)
+					if not self.turn_started then
+						self.turn_started = true
+						return self:output({ type = "started", event_name = "dsh.turn.started" }, "turn/start", ts)
+					end
 				elseif not self.turn_started then
 					-- Discard any trailing events belonging to a previously cancelled turn.
 				elseif ev_type == "turn/end" then
-					self.finished = true
-					local reason_obj = data.reason
-					local failure = turn_end_failure(reason_obj)
-					local metadata = {
-						reason = values.is_table(reason_obj) and values.opt(reason_obj.kind) or nil,
-					}
-					if failure == nil then
-						return self:output({
-							type = "completed",
-							event_name = "dsh.turn.completed",
-							metadata = metadata,
-						}, "turn/end", ts)
-					end
-					return self:output({
-						type = "failed",
-						event_name = "dsh.turn.failed",
-						failure = failure,
-						metadata = metadata,
-					}, "turn/end", ts)
+					-- Keep the BCN turn open until DSH finishes any armed goal rounds or subagent tree work.
 				elseif ev_type == "tool/call" then
 					local call_id = values.opt(data.callId)
 					local tool_name = values.opt(data.name)
@@ -473,6 +457,32 @@ function TurnStream:read_event()
 						compaction_id = tostring(cid),
 					}, ev_type, ts)
 				end
+			elseif method == "bridge/turnSettled" then
+				if values.opt(params.messageId) == self.turn.id then
+					local turn_num = values.opt(params.turn)
+					if turn_num ~= nil then
+						self.provider_turn_id = tostring(turn_num)
+					end
+					self.finished = true
+					local reason_obj = params.reason
+					local failure = turn_end_failure(reason_obj)
+					local metadata = {
+						reason = values.is_table(reason_obj) and values.opt(reason_obj.kind) or nil,
+					}
+					if failure == nil then
+						return self:output({
+							type = "completed",
+							event_name = "dsh.turn.completed",
+							metadata = metadata,
+						}, "turn/end", ts)
+					end
+					return self:output({
+						type = "failed",
+						event_name = "dsh.turn.failed",
+						failure = failure,
+						metadata = metadata,
+					}, "turn/end", ts)
+				end
 			elseif method == "agent/error" then
 				local err_obj = values.is_table(params.error) and params.error or EMPTY
 				bcn.log.warning("DSH agent/error for session %s: %s",
@@ -547,7 +557,6 @@ function TurnStream:close(timeout_ms)
 		local budget <const> = timeout_ms ~= nil and timeout_ms or self.timeout_ms
 		pcall(self.connection.server.request, self.connection.server, "turn/cancel", {
 			sessionId = self.connection.session.provider_thread_id,
-			timeoutMs = budget,
 		}, budget)
 		if self.connection.server ~= nil then
 			self.connection.server.events:clear()
@@ -754,6 +763,7 @@ function DshHarness:start_session(request, timeout_ms)
 			effort = self.effort ~= nil and self.effort or bcn.json.null,
 			instructions = join_instructions(request.instructions),
 			sandboxPolicy = sandbox,
+			timeoutMs = remaining,
 		}, remaining)
 		local sid = values.opt(result.sessionId)
 		if not values.is_string(sid) or sid == "" then
@@ -895,6 +905,7 @@ function DshHarness:reconcile_session(session, _turn, _stream_id, _has_approval,
 				effort = self.effort ~= nil and self.effort or bcn.json.null,
 				instructions = join_instructions(connection.request.instructions),
 				sandboxPolicy = sandbox,
+				timeoutMs = remaining,
 			}, remaining)
 			if values.opt(res.sessionId) ~= session.provider_thread_id then
 				error(errors.bridge("DSH resumed a different provider session", "state_mismatch"), 0)
