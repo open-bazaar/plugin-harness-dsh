@@ -1,0 +1,31 @@
+{
+  "scenarios": [
+    "mcp-once",
+    "bcc",
+    "full-access",
+    "recovery",
+    "refresh",
+    "background"
+  ],
+  "full_access_scenarios": ["full-access"],
+  "api_key_env": "DEEPSEEK_API_KEY",
+  "api_key_option": "api_key",
+  "model_option": "model",
+  "inspect_mcp_tool": true,
+  "mcp_prompt_tool": "mcp__test__get_value",
+  "mcp_tool_name": "test/get_value",
+  "mcp_approval_action": "mcp_tool_approval",
+  "command_approval_action": "command_execution",
+  "approval_call_id_field": "callId",
+  "steer_input": "Please keep your reply brief.",
+  "process_match": [".bcn-dsh-"],
+  "process_env_key": "DSH_HOME",
+  "instruction_files": ["AGENTS.md"],
+  "refresh_file": "AGENTS.md",
+  "background_hint": "with the bash tool's `run_in_background` option set to `true`, without a trailing `&`. Keep that background job running after this turn.",
+  "prepare_script": "tests/prepare-e2e.sh",
+  "verify_source_audit": true,
+  "verify_model_updated": true,
+  "command_detail_mode": "exit_and_cwd",
+  "verify_mcp_detail": true
+}
