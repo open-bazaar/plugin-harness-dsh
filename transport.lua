@@ -647,24 +647,20 @@ function BridgeServer:wait_close(wait_ms)
 	if self.close_done then
 		return true
 	end
-	if wait_ms ~= nil and wait_ms <= 0 then
+	if wait_ms <= 0 then
 		return false
 	end
 	local co <const> = coroutine.running()
 	local state <const> = { co = co, waiting = true }
 	self.close_waiters[#self.close_waiters + 1] = state
 	if not self.close_done then
-		if wait_ms ~= nil then
-			bcn.sleep(wait_ms, co)
-		else
-			bcn.wait(co)
-		end
+		bcn.sleep(wait_ms, co)
 	end
 	state.waiting = false
 	return self.close_done
 end
 
-function BridgeServer:close(timeout_ms, wait, on_done)
+function BridgeServer:close(timeout_ms, on_done)
 	if on_done ~= nil then
 		if self.close_done then
 			pcall(on_done, self)
@@ -709,9 +705,6 @@ function BridgeServer:close(timeout_ms, wait, on_done)
 			end)
 			self:finish_close()
 		end)
-	end
-	if wait ~= false then
-		return self:wait_close(budget)
 	end
 	return self.close_done
 end

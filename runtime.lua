@@ -714,7 +714,7 @@ function DshHarness:close_connection(connection, timeout_ms)
 	local server = connection.server
 	connection.server = nil
 	self.closing[#self.closing + 1] = server
-	server:close(timeout_ms, false, self.on_server_closed)
+	server:close(timeout_ms, self.on_server_closed)
 	return server
 end
 

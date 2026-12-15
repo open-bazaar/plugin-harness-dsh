@@ -60,14 +60,26 @@ end
 function SourceAudit:publish(data, direction, packet, known_id, known_method, known_params)
 	self.sequence = self.sequence + 1
 	local subscribed <const> = bcn.events.subscribed(EVENT_NAMES[direction])
+	local reply_dir <const> = direction == "sent" and "received" or "sent"
+	local reply_subscribed <const> = bcn.events.subscribed(EVENT_NAMES[reply_dir])
 	local pending = self.requests[direction]
 	if not subscribed then
-		if type(packet) == "table" and next(pending) ~= nil then
+		if type(packet) == "table" then
 			local pkt_method = known_params == nil and values.opt(packet.method) or known_method
-			if pkt_method == nil then
-				local pkt_id = known_params == nil and values.opt(packet.id) or known_id
-				if pkt_id ~= nil then
+			local pkt_id = known_params == nil and values.opt(packet.id) or known_id
+			if pkt_id ~= nil then
+				if pkt_method == nil then
 					pending[pkt_id] = nil
+				elseif reply_subscribed then
+					local params = known_params or (values.is_table(packet.params) and packet.params or EMPTY)
+					local provider_session_id = values.opt(params.sessionId)
+					if provider_session_id ~= nil and self.context.provider_session_id == nil then
+						self.context.provider_session_id = provider_session_id
+					end
+					local saved = values.copy_shallow(self.context)
+					saved.turn_id = self.turn_id or saved.turn_id
+					saved.provider_session_id = provider_session_id or saved.provider_session_id
+					self.requests[reply_dir][pkt_id] = saved
 				end
 			end
 		end
@@ -100,9 +112,7 @@ function SourceAudit:publish(data, direction, packet, known_id, known_method, kn
 			end
 		end
 
-		local reply_dir <const> = direction == "sent" and "received" or "sent"
-		local track_reply <const> = pkt_method ~= nil and pkt_id ~= nil
-			and bcn.events.subscribed(EVENT_NAMES[reply_dir])
+		local track_reply <const> = pkt_method ~= nil and pkt_id ~= nil and reply_subscribed
 		if track_reply then
 			ctx = values.copy_shallow(ctx)
 		else

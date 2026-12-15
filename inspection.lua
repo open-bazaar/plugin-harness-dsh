@@ -171,7 +171,7 @@ function inspection.inspect(workspace, timeout_ms)
 
 	if server ~= nil then
 		if ok then
-			pcall(server.close, server, CLOSE_TIMEOUT_MS, false)
+			pcall(server.close, server, CLOSE_TIMEOUT_MS)
 			local remaining <const> = deadline - bcn.monotonic_ms()
 			if remaining > 0 then
 				pcall(server.wait_close, server, math.min(CLOSE_TIMEOUT_MS, remaining))

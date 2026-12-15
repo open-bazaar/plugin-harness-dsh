@@ -58,19 +58,19 @@ function formatModel(route) {
   return route.model;
 }
 
-function resolveRoute(llm, defaults, modelOpt, effortOpt, fallback) {
-  const base = fallback && typeof fallback === "object"
-    ? { ...fallback }
-    : (defaults && typeof defaults === "object" ? { ...defaults } : {});
-  const trimmedModel = typeof modelOpt === "string" ? modelOpt.trim() : "";
-  const trimmedEffort = typeof effortOpt === "string" ? effortOpt.trim() : "";
+function trimOption(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function resolveRoute(llm, baseRoute, modelOpt, effortOpt) {
+  const base = baseRoute && typeof baseRoute === "object" ? { ...baseRoute } : {};
   let route = base;
-  if (trimmedModel) {
-    const slash = trimmedModel.indexOf("/");
+  if (modelOpt) {
+    const slash = modelOpt.indexOf("/");
     let matchedProvider = false;
-    if (slash > 0 && slash < trimmedModel.length - 1) {
-      const provider = trimmedModel.slice(0, slash);
-      const model = trimmedModel.slice(slash + 1);
+    if (slash > 0 && slash < modelOpt.length - 1) {
+      const provider = modelOpt.slice(0, slash);
+      const model = modelOpt.slice(slash + 1);
       const registered = typeof llm?.listProviders === "function"
         ? new Set(llm.listProviders().map((p) => p?.id).filter((id) => typeof id === "string" && id.length > 0))
         : null;
@@ -82,14 +82,14 @@ function resolveRoute(llm, defaults, modelOpt, effortOpt, fallback) {
     if (!matchedProvider) {
       route = {
         ...(typeof base.provider === "string" && base.provider ? { provider: base.provider } : {}),
-        model: trimmedModel,
+        model: modelOpt,
       };
     }
   }
-  if (trimmedEffort) {
-    route.reasoningEffort = trimmedEffort;
+  if (effortOpt) {
+    route.reasoningEffort = effortOpt;
   }
-  return { route, explicit: Boolean(trimmedModel || trimmedEffort) };
+  return { route, explicit: Boolean(modelOpt || effortOpt) };
 }
 
 export function apply(ctx) {
@@ -166,7 +166,19 @@ function boot(ctx) {
     }
   };
 
+  const isGoalDriverActive = () => {
+    if (!ctx.registry || typeof ctx.registry.values !== "function") return false;
+    for (const runtime of ctx.registry.values()) {
+      if (runtime?.name !== "goal-round-driver") continue;
+      for (const fiber of runtime.fibers ?? []) {
+        if (fiber?.state === 2) return true;
+      }
+    }
+    return false;
+  };
+
   const isGoalDriving = (agent) => {
+    if (!isGoalDriverActive()) return false;
     const goals = ctx.get("goals");
     if (typeof goals?.get !== "function") return false;
     const goal = goals.get(agent);
@@ -196,8 +208,8 @@ function boot(ctx) {
     unsubs.push(ctx.on("goal/changed", ({ agent: subject }) => {
       if (subject === agent) finish();
     }));
-    unsubs.push(ctx.on("goal/activation-changed", ({ agent: subject }) => {
-      if (subject === agent) finish();
+    unsubs.push(ctx.on("internal/status", (fiber) => {
+      if (fiber?.runtime?.name === "goal-round-driver" && fiber.state !== 2) finish();
     }));
     unsubs.push(ctx.on("agent/disposed", ({ agent: subject }) => {
       if (subject === agent) finish();
@@ -235,7 +247,7 @@ function boot(ctx) {
         }
       }
     } catch (error) {
-      if (!active.cancelled && active.endReason === undefined) {
+      if (!active.cancelled && active.endReason === undefined && active.agentError === undefined) {
         active.endReason = { kind: "error", error: structuredError(error) };
       }
     } finally {
@@ -243,13 +255,23 @@ function boot(ctx) {
         activeTurns.delete(sid);
       }
       if (!active.cancelled && handles.has(sid)) {
+        let reason;
+        if (active.agentError !== undefined) {
+          reason = { kind: "error", error: active.agentError.error };
+        } else if (active.goalStopped) {
+          reason = { kind: "error", error: { message: "Goal execution stopped before reaching a terminal state." } };
+        } else if (active.endReason !== undefined) {
+          reason = active.endReason;
+        } else {
+          reason = { kind: "error", error: { message: "DSH turn ended without a terminal turn/end event" } };
+        }
         writeLine({
           method: "bridge/turnSettled",
           params: {
             sessionId: sid,
             messageId: active.messageId,
             turn: active.turn,
-            reason: active.endReason ?? { kind: "completed" },
+            reason,
             emittedAtMs: Date.now(),
           },
         });
@@ -263,7 +285,8 @@ function boot(ctx) {
   };
 
   const selectRoute = async (modelOpt, effortOpt, fallback) => {
-    const { route, explicit } = resolveRoute(llm, defaultRoute(), modelOpt, effortOpt, fallback);
+    const base = fallback && typeof fallback === "object" ? fallback : defaultRoute();
+    const { route, explicit } = resolveRoute(llm, base, modelOpt, effortOpt);
     if (explicit && typeof llm?.resolveCallConfig === "function") {
       await llm.resolveCallConfig(route);
     }
@@ -379,8 +402,12 @@ function boot(ctx) {
       if (event?.type === "turn/start") {
         active.turn = event.data?.turn ?? active.turn;
         active.endReason = undefined;
+        active.goalStopped = false;
       } else if (event?.type === "turn/end") {
         active.endReason = event.data?.reason;
+        if (active.agentError !== undefined && (event.seq ?? 0) >= active.agentError.atOffset) {
+          active.agentError = undefined;
+        }
       }
     }
     let toolMeta;
@@ -414,12 +441,35 @@ function boot(ctx) {
     });
   });
 
+  ctx.on("goal/activation-changed", (change) => {
+    const sid = change?.sessionId ?? agentId(change?.agent);
+    if (sid === undefined || !handles.has(sid)) return;
+    const active = activeTurns.get(sid);
+    if (active === undefined) return;
+    const agent = handles.get(sid)?.agent;
+    const activation = change?.goal?.activation;
+    if (activation === "disarmed" && agent && ctx.get("goals")?.get(agent)?.phase === "active") {
+      active.goalStopped = true;
+    } else if (activation === "armed") {
+      active.goalStopped = false;
+    }
+    if (typeof active.wake === "function") {
+      active.wake();
+    }
+  });
+
   ctx.on("agent/error", ({ agent, turn, step, error }) => {
     const sid = agentId(agent);
     if (sid === undefined || !handles.has(sid)) return;
+    const errObj = structuredError(error);
+    const active = activeTurns.get(sid);
+    if (active !== undefined) {
+      if (turn !== undefined) active.turn = turn;
+      active.agentError = { error: errObj, atOffset: agent.session?.seq ?? 0 };
+    }
     writeLine({
       method: "agent/error",
-      params: { sessionId: sid, turn, step, error: structuredError(error), emittedAtMs: Date.now() },
+      params: { sessionId: sid, turn, step, error: errObj, emittedAtMs: Date.now() },
     });
   });
 
@@ -502,7 +552,7 @@ function boot(ctx) {
 
     async ["session/create"](params) {
       await awaitMcpSettled(params?.timeoutMs);
-      const route = await selectRoute(params?.model, params?.effort);
+      const route = await selectRoute(trimOption(params?.model), trimOption(params?.effort));
       const fsSvc = ctx.get("fs");
       let cwd = params?.cwd;
       if (typeof cwd === "string" && cwd && typeof fsSvc?.resolve === "function" && typeof fsSvc?.processPath === "function") {
@@ -531,8 +581,8 @@ function boot(ctx) {
     async ["session/resume"](params) {
       await awaitMcpSettled(params?.timeoutMs);
       const fallback = defaultRoute();
-      const modelOpt = typeof params?.model === "string" ? params.model.trim() : "";
-      const effortOpt = typeof params?.effort === "string" ? params.effort.trim() : "";
+      const modelOpt = trimOption(params?.model);
+      const effortOpt = trimOption(params?.effort);
       const handle = await agents.resume({
         resumeSessionId: params.sessionId,
         agentOptions: fallback,
@@ -572,6 +622,8 @@ function boot(ctx) {
         messageId,
         turn: null,
         endReason: undefined,
+        agentError: undefined,
+        goalStopped: false,
         cancelled: false,
         wake: null,
       };
@@ -622,8 +674,24 @@ function boot(ctx) {
         agent.cancel({ kind: "user" }, { keepInbox: false });
       }
       const subagents = ctx.get("subagents");
-      if (typeof subagents?.drainDescendants === "function") {
-        try { await subagents.drainDescendants([agent]); } catch {}
+      if (typeof agents?.list === "function" && typeof subagents?.rootOf === "function") {
+        const descendants = [];
+        for (const candidate of agents.list()) {
+          if (candidate === agent) continue;
+          try {
+            if (subagents.rootOf(candidate) === agent) {
+              if (candidate.status !== "idle") {
+                candidate.cancel({ kind: "parent" }, { keepInbox: false });
+              }
+              descendants.push(candidate);
+            }
+          } catch {}
+        }
+        if (descendants.length > 0) {
+          await Promise.allSettled(descendants.map((child) =>
+            typeof child.whenIdle === "function" ? child.whenIdle() : Promise.resolve()
+          ));
+        }
       }
       if (typeof agent.whenIdle === "function") {
         try { await agent.whenIdle(); } catch {}
