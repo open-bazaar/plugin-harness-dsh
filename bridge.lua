@@ -1,6 +1,7 @@
 -- Embedded zero-dependency Cordis bridge plugin and workspace overlay management.
 local bcn <const> = require "bcn"
 local fs <const> = require "bcn.fs"
+local errors <const> = require "errors"
 
 local bridge <const> = {}
 
@@ -8,18 +9,14 @@ local OVERLAY_PREFIX <const> = ".bcn-dsh-"
 local BRIDGE_FILE <const> = "bridge.mjs"
 local PATCH_FILE <const> = "patch.json"
 
+local active_overlays <const> = {}
+local overlay_queue <const> = bcn.newqueue()
+local shutting_down = false
+
 bridge.SOURCE = [[import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 
 export const name = "bcn-dsh-bridge";
-
-const SUPPORTED_IMAGE_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-]);
 
 const FORWARDED_EVENTS = new Set([
   "turn/start",
@@ -73,7 +70,13 @@ function parseModelOption(raw, defaults, registeredProviders) {
       return { route: { provider, model }, explicit: { provider, model } };
     }
   }
-  return { route: { ...base, model: trimmed }, explicit: { model: trimmed } };
+  return {
+    route: {
+      ...(typeof base.provider === "string" && base.provider ? { provider: base.provider } : {}),
+      model: trimmed,
+    },
+    explicit: { model: trimmed },
+  };
 }
 
 export function apply(ctx) {
@@ -114,7 +117,6 @@ function boot(ctx) {
   const llm = ctx.get("llm");
   const jobs = ctx.get("jobs");
   const handles = new Map();
-  const routes = new WeakMap();
   const callArgs = new Map();
   const callMeta = new Map();
   const pendingApprovals = new Map();
@@ -177,20 +179,6 @@ function boot(ctx) {
     }
     session.append("sandbox/mode", { mode: sandboxPolicy });
     session.append("approval/policy", { policy: sandboxPolicy === "danger-full-access" ? "never" : "ask" });
-  };
-
-  const modelSupportsImages = async (agent) => {
-    const route = agent.model?.current?.() ?? routes.get(agent);
-    const attachments = ctx.get("attachments");
-    if (!route?.provider || !route.model || typeof attachments?.saveImages !== "function" || typeof llm?.resolveModelInfo !== "function") {
-      return false;
-    }
-    try {
-      const info = await llm.resolveModelInfo(route.provider, route.model);
-      return Array.isArray(info?.input) && info.input.includes("image");
-    } catch {
-      return false;
-    }
   };
 
   // Observe parsed arguments before approval so approval cards carry exact command/arguments.
@@ -406,7 +394,6 @@ function boot(ctx) {
       const { agent } = handle;
       const sid = agentId(agent);
       handles.set(sid, handle);
-      routes.set(agent, route);
       if (params?.sandboxPolicy) {
         applySandboxPolicy(agent.session, params.sandboxPolicy);
       }
@@ -417,78 +404,43 @@ function boot(ctx) {
     },
 
     async ["session/resume"](params) {
-      let savedRoute;
-      if (typeof persistence?.open === "function") {
-        try {
-          const stored = await persistence.open(params.sessionId, "read");
-          try {
-            const log = await stored.read();
-            const last = log.events.findLast((ev) => ev.type === "request/header");
-            const cfg = last?.data?.header?.config;
-            if (cfg?.provider && cfg?.model) {
-              savedRoute = {
-                provider: cfg.provider,
-                model: cfg.model,
-                ...(cfg.reasoningEffort ? { reasoningEffort: cfg.reasoningEffort } : {}),
-              };
-            }
-          } finally {
-            await stored.close();
-          }
-        } catch {}
-      }
-      const { route, explicit } = await resolveRoute(params?.model, params?.effort, savedRoute);
+      const fallback = defaultRoute();
+      const hasExplicitModel = typeof params?.model === "string" && params.model.trim().length > 0;
+      const hasExplicitEffort = typeof params?.effort === "string" && params.effort.trim().length > 0;
       const handle = await agents.resume({
         resumeSessionId: params.sessionId,
-        agentOptions: route,
-        setup: (agentCtx) => configureSession(agentCtx, params ?? {}),
+        agentOptions: fallback,
+        setup: async (agentCtx, agent) => {
+          configureSession(agentCtx, params ?? {});
+          if (hasExplicitModel || hasExplicitEffort) {
+            const base = agent.model?.current?.() ?? fallback;
+            const { route } = await resolveRoute(params?.model, params?.effort, base);
+            if (typeof agent.model?.select === "function" && route.provider && route.model) {
+              agent.model.select(route);
+            }
+          }
+        },
       });
       const { agent } = handle;
-      if ((explicit.provider !== undefined || explicit.model !== undefined || explicit.reasoningEffort !== undefined) && typeof agent.model?.select === "function") {
-        agent.model.select(route);
-      }
       const sid = agentId(agent);
       handles.set(sid, handle);
-      routes.set(agent, route);
       if (params?.sandboxPolicy) {
         applySandboxPolicy(agent.session, params.sandboxPolicy);
       }
       return {
         sessionId: sid,
         status: agent.status,
-        model: formatModel(agent.model?.current?.() ?? route),
+        model: formatModel(agent.model?.current?.() ?? fallback),
       };
     },
 
-    async ["turn/start"](params) {
+    ["turn/start"](params) {
       const { agent } = owned(params.sessionId);
-      const content = [{ type: "text", text: String(params.inputText ?? "") }];
-      const atts = Array.isArray(params.attachments) ? params.attachments : [];
-      if (atts.length > 0) {
-        const canImage = await modelSupportsImages(agent);
-        const store = ctx.get("attachments");
-        for (const att of atts) {
-          const mt = typeof att?.mediaType === "string" ? att.mediaType : "";
-          if (canImage && SUPPORTED_IMAGE_TYPES.has(mt) && typeof att?.path === "string") {
-            try {
-              const data = await readFile(att.path);
-              const refs = await store.saveImages([{ data, mediaType: mt }]);
-              if (refs.length === 1) {
-                content.push({ type: "image", attachment: refs[0] });
-                continue;
-              }
-            } catch {}
-          }
-          if (typeof att?.path === "string" && att.path) {
-            content.push({ type: "text", text: "Attached file: " + att.path });
-          }
-        }
-      }
       const messageId = typeof params.messageId === "string" && params.messageId ? params.messageId : randomUUID();
       const message = Object.freeze({
         id: messageId,
         role: "user",
-        content: Object.freeze(content),
+        content: Object.freeze([{ type: "text", text: String(params.inputText ?? "") }]),
         source: Object.freeze({ kind: "user" }),
       });
       agent.followup(message);
@@ -613,32 +565,59 @@ function boot(ctx) {
 }
 ]]
 
-function bridge.remove_overlay(overlay)
-	if overlay == nil or overlay.removed then
+function bridge.is_shutting_down()
+	return shutting_down
+end
+
+local function remove_overlay_locked(overlay)
+	if overlay == nil then
+		return
+	end
+	if overlay.removed and not shutting_down then
 		return
 	end
 	overlay.removed = true
+	active_overlays[overlay] = nil
 	pcall(fs.remove, overlay.patch_abs)
 	pcall(fs.remove, overlay.bridge_abs)
 	pcall(fs.remove, overlay.dir_abs)
 end
 
-function bridge.write_overlay(workspace)
-	local dir_rel <const> = OVERLAY_PREFIX .. bcn.random_token(9)
-	local dir_abs <const> = bcn.path.clean(bcn.path.join(workspace, dir_rel))
-	local bridge_abs <const> = bcn.path.clean(bcn.path.join(dir_abs, BRIDGE_FILE))
-	local patch_abs <const> = bcn.path.clean(bcn.path.join(dir_abs, PATCH_FILE))
-	local bridge_uri <const> = bcn.path.to_file_uri(bridge_abs)
+function bridge.remove_overlay(overlay)
+	if overlay == nil then
+		return
+	end
+	if overlay.removed and not shutting_down then
+		return
+	end
+	overlay_queue(remove_overlay_locked, overlay)
+end
 
-	local overlay <const> = {
-		dir_abs = dir_abs,
-		bridge_abs = bridge_abs,
-		patch_abs = patch_abs,
-		removed = false,
-	}
+local function cleanup_all_locked()
+	local pending = {}
+	for overlay in pairs(active_overlays) do
+		pending[#pending + 1] = overlay
+	end
+	for i = 1, #pending do
+		remove_overlay_locked(pending[i])
+	end
+end
 
+function bridge.begin_shutdown()
+	shutting_down = true
+	overlay_queue(cleanup_all_locked)
+end
+
+local function write_overlay_locked(overlay, bridge_uri)
+	if shutting_down then
+		remove_overlay_locked(overlay)
+		error(errors.unavailable("DSH plugin is shutting down"), 0)
+	end
 	local ok, err = pcall(function()
-		fs.write(bridge_abs, bridge.SOURCE)
+		fs.write(overlay.bridge_abs, bridge.SOURCE)
+		if shutting_down then
+			error(errors.unavailable("DSH plugin is shutting down"), 0)
+		end
 		local patch <const> = bcn.json.encode({
 			{ id = "sdk-jsonrpc-server", disabled = true },
 			{ id = "schedule", disabled = true },
@@ -648,15 +627,40 @@ function bridge.write_overlay(workspace)
 			{ id = "action-cards", disabled = true },
 			{ id = "creation-recommendations", disabled = true },
 			{ id = "plugin-recommendations", disabled = true },
+			{ id = "tool-jobs", config = { completionDelivery = "quiet" } },
 			{ insert = { { id = "bcn-dsh-bridge", name = bridge_uri } } },
 		})
-		fs.write(patch_abs, patch)
+		fs.write(overlay.patch_abs, patch)
+		if shutting_down then
+			error(errors.unavailable("DSH plugin is shutting down"), 0)
+		end
 	end)
 	if not ok then
-		bridge.remove_overlay(overlay)
+		remove_overlay_locked(overlay)
 		error(err, 0)
 	end
 	return overlay
+end
+
+function bridge.write_overlay(workspace)
+	if shutting_down then
+		error(errors.unavailable("DSH plugin is shutting down"), 0)
+	end
+	local dir_rel <const> = OVERLAY_PREFIX .. bcn.random_token(9)
+	local dir_abs <const> = bcn.path.join(workspace, dir_rel)
+	local bridge_abs <const> = bcn.path.join(dir_abs, BRIDGE_FILE)
+	local patch_abs <const> = bcn.path.join(dir_abs, PATCH_FILE)
+	local bridge_uri <const> = bcn.path.to_file_uri(bridge_abs)
+
+	local overlay <const> = {
+		dir_abs = dir_abs,
+		bridge_abs = bridge_abs,
+		patch_abs = patch_abs,
+		removed = false,
+	}
+	-- Register ownership before the first yielding write so shutdown cleans it up even mid-write.
+	active_overlays[overlay] = true
+	return overlay_queue(write_overlay_locked, overlay, bridge_uri)
 end
 
 return bridge

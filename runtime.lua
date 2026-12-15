@@ -330,7 +330,7 @@ function TurnStream:read_event()
 		if packet.__transport_error ~= nil then
 			error(packet.__transport_error, 0)
 		end
-		local params = values.is_table(packet.params) and packet.params or EMPTY
+		local params = packet.params
 		if values.opt(params.sessionId) == expected_sid then
 			local method <const> = packet.method
 			local ts = values.opt(params.emittedAtMs) or bcn.now()
@@ -615,7 +615,7 @@ function Connection:answer(packet)
 		bcn.log.warning("No active turn owns DSH request %s", tostring(packet.id))
 		return approval.decline()
 	end
-	local params = values.is_table(packet.params) and packet.params or EMPTY
+	local params = packet.params
 	if values.opt(params.sessionId) ~= self.session.provider_thread_id then
 		bcn.log.warning("DSH request %s refers to a different session", tostring(packet.id))
 		return approval.decline()
@@ -629,13 +629,17 @@ function Connection:answer(packet)
 	return res
 end
 
-function Connection:open(timeout_ms)
+function Connection:open(deadline)
 	local env = values.copy_shallow(self.request.environment)
 	if self.owner.api_key ~= nil then
 		env.DEEPSEEK_API_KEY = self.owner.api_key
 	end
-	local startup_ms <const> = math.min(timeout_ms, self.owner.startup_timeout_ms)
+	local startup_deadline <const> = math.min(deadline, bcn.monotonic_ms() + self.owner.startup_timeout_ms)
 	for attempt = 1, INIT_ATTEMPTS do
+		local remaining <const> = startup_deadline - bcn.monotonic_ms()
+		if remaining <= 0 then
+			error(errors.timeout("DSH bridge startup timed out"), 0)
+		end
 		self.source = source_mod.new({
 			agent_id = self.owner.input.agent_id,
 			harness = PROVIDER,
@@ -648,15 +652,16 @@ function Connection:open(timeout_ms)
 			function(packet)
 				return self:answer(packet)
 			end,
-			startup_ms,
-			self.source
+			remaining,
+			self.source,
+			startup_deadline
 		)
 		if ok then
 			self.server = srv
 			self:start_watch()
 			return
 		end
-		if not errors.is(srv, "TimeoutError") or attempt == INIT_ATTEMPTS then
+		if not errors.is(srv, "TimeoutError") or attempt == INIT_ATTEMPTS or (startup_deadline - bcn.monotonic_ms()) <= 0 then
 			error(srv, 0)
 		end
 		bcn.log.warning("Retrying DSH bridge startup for session %s after timeout", tostring(self.session.id))
@@ -732,12 +737,13 @@ end
 
 function DshHarness:start_session(request, timeout_ms)
 	local budget <const> = values.clamp_timeout_ms(timeout_ms, DEFAULT_TURN_TIMEOUT_MS)
+	local deadline <const> = bcn.monotonic_ms() + budget
 	self.sessions[request.id] = request
 	local previous = self.connections[request.id]
 	self.connections[request.id] = nil
 	if previous ~= nil then
 		finish_stream(previous.stream)
-		self:close_connection(previous, budget)
+		self:close_connection(previous, self.shutdown_timeout_ms)
 	end
 	self:prune_closing()
 
@@ -747,14 +753,15 @@ function DshHarness:start_session(request, timeout_ms)
 		if sandbox == nil then
 			error(errors.protocol("Unsupported sandbox policy: " .. tostring(request.sandbox_policy)), 0)
 		end
-		connection:open(budget)
+		connection:open(deadline)
+		local remaining <const> = deadline - bcn.monotonic_ms()
 		local result <const> = connection.server:request("session/create", {
 			cwd = tostring(request.workspace),
 			model = self.model ~= nil and self.model or bcn.json.null,
 			effort = self.effort ~= nil and self.effort or bcn.json.null,
 			instructions = join_instructions(request.instructions),
 			sandboxPolicy = sandbox,
-		}, budget)
+		}, remaining)
 		local sid = values.opt(result.sessionId)
 		if not values.is_string(sid) or sid == "" then
 			error(errors.protocol("DSH session/create missing sessionId"), 0)
@@ -769,7 +776,7 @@ function DshHarness:start_session(request, timeout_ms)
 		end
 	end)
 	if not ok then
-		self:close_connection(connection, budget)
+		self:close_connection(connection, self.shutdown_timeout_ms)
 		return {
 			status = "failed",
 			failure = errors.failure(err, false),
@@ -798,23 +805,10 @@ function DshHarness:start_turn(session, turn, stream_id, timeout_ms)
 		connection.source.turn_id = turn.id
 	end
 
-	local raw_atts = turn.attachments
-	local atts = table.create(values.is_table(raw_atts) and #raw_atts or 0)
-	if values.is_table(raw_atts) then
-		for i = 1, #raw_atts do
-			local att = raw_atts[i]
-			atts[#atts + 1] = {
-				path = tostring(att.path),
-				mediaType = values.opt(att.media_type) or "",
-			}
-		end
-	end
-
 	local ok, res = pcall(connection.server.request, connection.server, "turn/start", {
 		sessionId = session.provider_thread_id,
 		inputText = turn.input_text,
 		messageId = turn.id,
-		attachments = bcn.json.array(atts),
 	}, budget)
 	if not ok then
 		stream.initial_error = res
@@ -854,8 +848,9 @@ function DshHarness:steer_turn(session, turn, input_text, timeout_ms)
 	return ok and values.is_table(result) and result.accepted == true
 end
 
-function DshHarness:reconcile_session(session, turn, stream_id, has_approval, timeout_ms)
+function DshHarness:reconcile_session(session, _turn, _stream_id, _has_approval, timeout_ms)
 	local budget <const> = values.clamp_timeout_ms(timeout_ms, DEFAULT_RECONCILE_TIMEOUT_MS)
+	local deadline <const> = bcn.monotonic_ms() + budget
 	if values.opt(session.provider_thread_id) == nil then
 		return {
 			status = "failed",
@@ -887,9 +882,9 @@ function DshHarness:reconcile_session(session, turn, stream_id, has_approval, ti
 	for attempt = 1, RECONCILE_ATTEMPTS do
 		if connection.server ~= nil then
 			finish_stream(connection.stream)
-			self:close_connection(connection, budget)
+			self:close_connection(connection, self.shutdown_timeout_ms)
 		end
-		local open_ok, open_err = pcall(connection.open, connection, budget)
+		local open_ok, open_err = pcall(connection.open, connection, deadline)
 		if not open_ok then
 			local needs_rec = errors.is(open_err, "BridgeUnavailable") or errors.is(open_err, "TimeoutError")
 			return {
@@ -900,13 +895,14 @@ function DshHarness:reconcile_session(session, turn, stream_id, has_approval, ti
 
 		local ok, outcome = pcall(function()
 			local sandbox <const> = SANDBOX_POLICIES[connection.request.sandbox_policy]
+			local remaining <const> = deadline - bcn.monotonic_ms()
 			local res <const> = connection.server:request("session/resume", {
 				sessionId = session.provider_thread_id,
 				model = self.model ~= nil and self.model or bcn.json.null,
 				effort = self.effort ~= nil and self.effort or bcn.json.null,
 				instructions = join_instructions(connection.request.instructions),
 				sandboxPolicy = sandbox,
-			}, budget)
+			}, remaining)
 			if values.opt(res.sessionId) ~= session.provider_thread_id then
 				error(errors.bridge("DSH resumed a different provider session", "state_mismatch"), 0)
 			end
@@ -924,11 +920,11 @@ function DshHarness:reconcile_session(session, turn, stream_id, has_approval, ti
 		if ok then
 			return outcome
 		end
-		self:close_connection(connection, budget)
+		self:close_connection(connection, self.shutdown_timeout_ms)
 		if errors.is(outcome, "BridgeUnavailable") or errors.is(outcome, "TimeoutError") then
 			bcn.log.warning("DSH recovery attempt %d failed for session %s: %s",
 				attempt, tostring(session.id), errors.message(outcome))
-			if attempt == RECONCILE_ATTEMPTS then
+			if attempt == RECONCILE_ATTEMPTS or (deadline - bcn.monotonic_ms()) <= 0 then
 				return {
 					status = "failed",
 					failure = errors.failure(outcome, true),

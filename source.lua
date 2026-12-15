@@ -32,7 +32,7 @@ SourceAudit.__index = SourceAudit
 
 function source.new(context)
 	return setmetatable({
-		context = values.copy_shallow(context),
+		context = context,
 		id = bcn.uuid.v7(),
 		sequence = 0,
 		turn_id = nil,

@@ -4,7 +4,6 @@ local values <const> = require "values"
 
 local approval <const> = {}
 
-local EMPTY <const> = values.EMPTY
 local APPROVAL_METHOD <const> = "approval/request"
 local ONCE_SCOPES <const> = { "once" }
 
@@ -32,7 +31,7 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 		bcn.log.warning("Unsupported DSH bridge request: %s", tostring(packet.method))
 		return approval.decline()
 	end
-	local params <const> = values.is_table(packet.params) and packet.params or EMPTY
+	local params <const> = packet.params
 	local tool_name <const> = values.opt(params.toolName)
 	local args = values.opt(params.arguments)
 	local details = {

@@ -1,8 +1,10 @@
 -- DeepSeek Harness (DSH) CLI as an agent's harness.
 local bcn <const> = require "bcn"
+local bridge <const> = require "bridge"
 local errors <const> = require "errors"
 local inspection <const> = require "inspection"
 local runtime_mod <const> = require "runtime"
+local transport <const> = require "transport"
 
 local harness
 
@@ -28,11 +30,13 @@ end
 
 local quit <const> = bcn.quit
 bcn.quit = function()
+	pcall(bridge.begin_shutdown)
 	local current_harness = harness
 	harness = nil
 	if current_harness ~= nil then
 		pcall(current_harness.close, current_harness)
 	end
+	pcall(transport.shutdown)
 	quit()
 end
 

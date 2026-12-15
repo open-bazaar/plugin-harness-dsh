@@ -72,7 +72,7 @@ end
 
 function inspection.inspect(workspace, timeout_ms)
 	local budget <const> = values.clamp_timeout_ms(timeout_ms, DEFAULT_INSPECT_TIMEOUT_MS)
-	local started <const> = bcn.monotonic_ms()
+	local deadline <const> = bcn.monotonic_ms() + budget
 	local ok_ver, version, ver_err = run_version(workspace, budget)
 	if not ok_ver then
 		return {
@@ -91,9 +91,15 @@ function inspection.inspect(workspace, timeout_ms)
 	local servers = {}
 
 	local ok, err = pcall(function()
-		local remaining = math.max(1000, budget - (bcn.monotonic_ms() - started))
-		server = transport.start(workspace, EMPTY, approval.decline, remaining, nil)
-		remaining = math.max(1000, budget - (bcn.monotonic_ms() - started))
+		local remaining = deadline - bcn.monotonic_ms()
+		if remaining <= 0 then
+			error(errors.timeout("DSH inspect timed out"), 0)
+		end
+		server = transport.start(workspace, EMPTY, approval.decline, remaining, nil, deadline)
+		remaining = deadline - bcn.monotonic_ms()
+		if remaining <= 0 then
+			error(errors.timeout("DSH inspect timed out"), 0)
+		end
 		local res <const> = server:request("inspect", {
 			cwd = tostring(workspace),
 			timeoutMs = remaining,
