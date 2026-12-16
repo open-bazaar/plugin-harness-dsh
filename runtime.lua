@@ -129,7 +129,6 @@ local function build_tool_info(tool_name, args, workspace, result_text, tool_met
 			cwd = cwd,
 			exit_code = exit_code,
 			output = result_text,
-			actions = bcn.json.array({}),
 		}
 	end
 	local server, mcp_tool = split_mcp_tool(tool_name)
